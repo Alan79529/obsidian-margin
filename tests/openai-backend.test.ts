@@ -410,6 +410,39 @@ describe("OpenAICompatibleBackend streaming, cancel, and timeout", () => {
     expect(remaining.filter((event) => event.type === "text-delta")).toEqual([]);
   });
 
+  it("drops remaining queued tokens when abort() runs after the queue already closed on [DONE]", async () => {
+    const payload =
+      'data: {"choices":[{"delta":{"content":"first"}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"second"}}]}\n\n' +
+      "data: [DONE]\n\n";
+
+    const backend = createBackend(
+      { apiKey: plantedKey },
+      vi.fn<typeof fetch>(async () => sseResponse(streamFromChunks([encodeUtf8(payload)]))),
+    );
+    const handle = await backend.start(createRequest());
+    const iterator = handle.events[Symbol.asyncIterator]();
+
+    const first = await iterator.next();
+    expect(first).toEqual({ value: { type: "text-delta", text: "first" }, done: false });
+
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    await handle.abort();
+
+    const remaining: TutorStreamEvent[] = [];
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) {
+        break;
+      }
+      remaining.push(next.value);
+    }
+
+    expect(remaining).toEqual([]);
+  });
+
   it("treats abort after done as a safe no-op that emits no extra events", async () => {
     const backend = createBackend(
       { apiKey: plantedKey },
@@ -466,6 +499,24 @@ describe("OpenAICompatibleBackend streaming, cancel, and timeout", () => {
     expect(events).toEqual([
       expect.objectContaining({ type: "error", code: "timeout" }),
     ]);
+  });
+
+  it("times out while reading a hanging HTTP error body", async () => {
+    const fetchImpl: typeof fetch = async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start() {
+          // Hang until the timeout abort cancels the reader.
+        },
+        cancel() {
+          // Best-effort cancel unblocks the hanging error-body read.
+        },
+      });
+      return new Response(body, { status: 500 });
+    };
+
+    const backend = createBackend({ apiKey: plantedKey, timeoutMs: 30 }, fetchImpl);
+    const events = await collectEvents(await backend.start(createRequest()));
+    expect(events).toEqual([expect.objectContaining({ type: "error", code: "timeout" })]);
   });
 
   it("clears the request timeout after headers arrive so a slow stream is not aborted", async () => {
@@ -577,6 +628,9 @@ describe("OpenAICompatibleBackend HTTP and network error mapping", () => {
     expect(mapEmbeddedStreamError({ error: { message: "Insufficient Balance" } }).code).toBe("quota");
     expect(mapEmbeddedStreamError({ error: { message: "Insufficient quota" } }).code).toBe("quota");
     expect(mapEmbeddedStreamError({ error: { message: "Rate limit exceeded" } }).code).toBe("rate-limit");
+    expect(mapEmbeddedStreamError({ error: { message: "Unauthorized" } }).code).toBe("auth");
+    expect(mapEmbeddedStreamError({ error: { message: "Rate limited" } }).code).toBe("rate-limit");
+    expect(mapEmbeddedStreamError({ error: { message: "Quota exceeded" } }).code).toBe("quota");
   });
 });
 
@@ -685,5 +739,26 @@ describe("OpenAICompatibleBackend secret redaction and masking", () => {
     }
     expect(maskApiKey("")).toBe("");
     expect(maskApiKey("   ")).toBe("");
+  });
+
+  it("redacts a custom secret that straddles the 8192-char HTTP error-body boundary", async () => {
+    const customSecret = "custom_provider_secret_987654321";
+    const bodyText = `${"x".repeat(8188)} ${customSecret} tail`;
+    const backend = createBackend(
+      { apiKey: plantedKey, extraSecrets: () => [customSecret] },
+      async () =>
+        new Response(streamFromChunks([encodeUtf8(bodyText)]), {
+          status: 401,
+          headers: { "Content-Type": "text/plain" },
+        }),
+    );
+
+    const events = await collectEvents(await backend.start(createRequest()));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "error", code: "auth" });
+    if (events[0]?.type === "error") {
+      expect(events[0].message).not.toContain(customSecret);
+      expect(events[0].message).not.toContain("cust");
+    }
   });
 });

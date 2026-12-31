@@ -63,13 +63,13 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
   }
 
   close(discardQueued = false): void {
+    if (discardQueued) {
+      this.items.length = 0;
+    }
     if (this.closed) {
       return;
     }
     this.closed = true;
-    if (discardQueued) {
-      this.items.length = 0;
-    }
     while (this.waiters.length > 0) {
       const waiter = this.waiters.shift();
       waiter?.({ value: undefined as never, done: true });
@@ -150,10 +150,19 @@ function errorBodyReadOverlap(extraSecrets?: readonly string[]): number {
   return Math.max(512, maxSecretLength + 64);
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const error = new Error("The operation was aborted.");
+    error.name = "AbortError";
+    throw error;
+  }
+}
+
 async function readBoundedBodyText(
   response: Response,
   maxChars: number,
   extraSecrets?: readonly string[],
+  signal?: AbortSignal,
 ): Promise<string> {
   const overlap = errorBodyReadOverlap(extraSecrets);
   const readLimit = maxChars + overlap;
@@ -161,8 +170,11 @@ async function readBoundedBodyText(
   const redactThenBound = (text: string): string =>
     redactSecrets(text, extraSecrets).slice(0, maxChars);
 
+  throwIfAborted(signal);
+
   if (!response.body) {
     const text = await response.text();
+    throwIfAborted(signal);
     return redactThenBound(text.slice(0, readLimit));
   }
 
@@ -170,7 +182,18 @@ async function readBoundedBodyText(
   const decoder = new TextDecoder("utf-8");
   let output = "";
 
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => {
+      // Best-effort cancel when the request is aborted or times out.
+    });
+  };
+
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
   try {
+    throwIfAborted(signal);
     while (output.length < readLimit) {
       const { done, value } = await reader.read();
       if (done) {
@@ -184,6 +207,9 @@ async function readBoundedBodyText(
       }
     }
   } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
     try {
       await reader.cancel();
     } catch {
@@ -196,6 +222,7 @@ async function readBoundedBodyText(
     }
   }
 
+  throwIfAborted(signal);
   return redactThenBound(output.slice(0, readLimit));
 }
 
@@ -481,7 +508,12 @@ export class OpenAICompatibleBackend implements TutorBackend {
         if (!response.ok) {
           let bodyText = "";
           try {
-            bodyText = await readBoundedBodyText(response, MAX_ERROR_BODY_CHARS, extraSecrets);
+            bodyText = await readBoundedBodyText(
+              response,
+              MAX_ERROR_BODY_CHARS,
+              extraSecrets,
+              controller.signal,
+            );
           } catch (error) {
             clearRequestTimeout();
             if (aborted) {

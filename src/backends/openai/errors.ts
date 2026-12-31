@@ -357,32 +357,18 @@ export function mapEmbeddedStreamError(
     .filter((part): part is string => typeof part === "string" && part.length > 0)
     .join(" ");
 
+  const hinted = classifyHint(haystack);
   let code: TutorErrorCode = "protocol";
-  if (
-    fields.status === 401 ||
-    fields.code === "401" ||
-    /invalid[\s_-]?api[\s_-]?key/i.test(haystack) ||
-    /authentication[\s_-]?error/i.test(haystack)
-  ) {
+  if (fields.status === 401 || fields.code === "401" || hinted === "auth") {
     code = "auth";
-  } else if (
-    fields.status === 402 ||
-    fields.code === "402" ||
-    /insufficient[\s_-]?quota/i.test(haystack) ||
-    /insufficient[\s_-]?balance/i.test(haystack)
-  ) {
+  } else if (fields.status === 402 || fields.code === "402" || hinted === "quota") {
     code = "quota";
-  } else if (
-    fields.status === 429 ||
-    fields.code === "429" ||
-    /rate[\s_-]?limit[\s_-]?exceeded/i.test(haystack)
-  ) {
+  } else if (fields.status === 429 || fields.code === "429" || hinted === "rate-limit") {
     code = "rate-limit";
   } else if (
     fields.status === 408 ||
     fields.status === 504 ||
-    /timeout/i.test(haystack) ||
-    /timed out/i.test(haystack)
+    hinted === "timeout"
   ) {
     code = "timeout";
   }
