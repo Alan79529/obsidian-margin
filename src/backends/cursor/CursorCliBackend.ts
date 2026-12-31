@@ -25,8 +25,8 @@ import {
   writeTmpContextFile,
 } from "./tmpContext";
 
-const MAX_STDERR_BYTES = 16 * 1024;
-const MAX_SHORT_STDOUT_BYTES = 256 * 1024;
+const MAX_STDERR_CHARS = 16 * 1024;
+const MAX_SHORT_STDOUT_CHARS = 256 * 1024;
 const DEFAULT_KILL_GRACE_MS = 250;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const SAFE_CHAT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -434,7 +434,7 @@ export class CursorCliBackend implements TutorBackend {
           finish({
             exitCode: null,
             stdout,
-            stderr: appendBounded(stderr, "Command timed out", MAX_STDERR_BYTES),
+            stderr: appendBounded(stderr, "Command timed out", MAX_STDERR_CHARS),
           });
         });
       }, timeoutMs);
@@ -467,11 +467,11 @@ export class CursorCliBackend implements TutorBackend {
 
       child.stdout?.on("data", (chunk: Buffer | string) => {
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        stdout = appendBounded(stdout, text, MAX_SHORT_STDOUT_BYTES);
+        stdout = appendBounded(stdout, text, MAX_SHORT_STDOUT_CHARS);
       });
       child.stderr?.on("data", (chunk: Buffer | string) => {
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-        stderr = appendBounded(stderr, text, MAX_STDERR_BYTES);
+        stderr = appendBounded(stderr, text, MAX_STDERR_CHARS);
       });
       child.on("error", (error) => {
         finish({
@@ -598,7 +598,7 @@ export class CursorCliBackend implements TutorBackend {
         terminated = true;
         const teardown =
           event.type === "error"
-            ? Promise.all([terminateActiveChild(), cleanupTmp()])
+            ? terminateActiveChild().then(() => cleanupTmp())
             : cleanupTmp();
         void teardown.finally(() => {
           queue.close();
@@ -687,7 +687,7 @@ export class CursorCliBackend implements TutorBackend {
 
           child.stderr?.on("data", (chunk: Buffer | string) => {
             const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-            stderr = appendBounded(stderr, text, MAX_STDERR_BYTES);
+            stderr = appendBounded(stderr, text, MAX_STDERR_CHARS);
           });
 
           child.on("error", (error) => {

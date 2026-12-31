@@ -170,6 +170,10 @@ describe("Core registry, learning modes, and redaction", () => {
     expect(redactSecrets("socks5h://u:p@proxy.local:1080")).toBe("socks5h://[REDACTED]@proxy.local:1080");
     expect(redactSecrets("Authorization: Basic dXNlcjpwYXNz")).toBe("Authorization: Basic [REDACTED]");
     expect(redactSecrets("Authorization: CustomRawSecretToken")).toBe("Authorization: [REDACTED]");
+    expect(redactSecrets("Authorization: ApiKey supersecret123")).toBe("Authorization: [REDACTED]");
+    expect(
+      redactSecrets('Authorization: Digest username="u", realm="r", response="deadbeef"\nX-Keep: ok'),
+    ).toBe("Authorization: Digest [REDACTED]\nX-Keep: ok");
   });
 });
 
@@ -827,9 +831,11 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
     await h2.abort();
     expect(taskkillCompleted).toBe(true);
     expect(spawnedCalls).toHaveLength(1);
+    expect(spawnedCalls[0]?.cmd.toLowerCase()).toContain("cmd.exe");
+    expect(spawnedCalls[0]?.args).toEqual(["/d", "/s", "/c", '""agent.cmd" "create-chat""']);
     expect(spawnedCalls[0]?.options.shell).toBe(false);
     expect(spawnedCalls[0]?.options.windowsHide).toBe(true);
-    expect(spawnedCalls[0]?.args.join(" ")).toContain("create-chat");
+    expect(spawnedCalls[0]?.options.windowsVerbatimArguments).toBe(true);
     expect(existsSync(path.join(tmpDir, "run-abort-create-chat.md"))).toBe(false);
   });
 

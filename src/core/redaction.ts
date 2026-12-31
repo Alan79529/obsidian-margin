@@ -1,7 +1,7 @@
 export const REDACTED_PLACEHOLDER = "[REDACTED]";
 
 const MASKED_PLACEHOLDER = "••••••••";
-const AUTHORIZATION_HEADER = /Authorization:\s*(?:(Bearer|Basic|Token|Digest)\s+)?\S+/gi;
+const AUTHORIZATION_HEADER = /Authorization\s*:\s*(?:(Bearer|Basic|Token|Digest)\s+)?[^\r\n]+/gi;
 const BEARER_TOKEN = /Bearer\s+[A-Za-z0-9._-]{8,}/gi;
 const SK_TOKEN = /\bsk-[A-Za-z0-9_-]{8,}/g;
 const PROXY_CREDENTIALS = /((?:https?|socks(?:4a?|5h?)?):\/\/)[^:\s/@]+:[^@\s/]+@/gi;
