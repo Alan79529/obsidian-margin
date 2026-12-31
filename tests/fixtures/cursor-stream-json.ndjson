@@ -1,0 +1,13 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/vault/notes","session_id":"00000000-0000-4000-8000-000000000001","model":"Auto","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Read the context file at \"/vault/.obsidian/plugins/lectio/.tmp/run-001.md\" and follow the learning mode instructions inside."}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"thinking","subtype":"delta","text":"The","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419513}
+{"type":"thinking","subtype":"delta","text":" reader","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419549}
+{"type":"thinking","subtype":"delta","text":" wants a plain explanation.","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"thinking","subtype":"completed","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"one"}]},"session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" two"}]},"session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" three"}]},"session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" four"}]},"session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419784}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" five"}]},"session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1798709419785}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"one two three four five"}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"result","subtype":"success","duration_ms":4711,"duration_api_ms":4711,"is_error":false,"result":"one two three four five","session_id":"00000000-0000-4000-8000-000000000001","request_id":"00000000-0000-4000-8000-000000000002","usage":{"inputTokens":16784,"outputTokens":36,"cacheReadTokens":2944,"cacheWriteTokens":0,"reasoningTokens":31}}
