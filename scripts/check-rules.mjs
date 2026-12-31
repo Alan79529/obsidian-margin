@@ -59,6 +59,20 @@ const SECRET_PATTERNS = [
 ];
 
 const MAX_FIXTURE_BYTES = 512 * 1024;
+const MAX_TRACKED_SCAN_BYTES = 2 * 1024 * 1024;
+const ALLOWED_FIXTURE_EXTENSIONS = new Set([".ndjson", ".jsonl", ".sse", ".txt", ".json"]);
+const BINARY_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".pdf",
+  ".zip",
+  ".woff",
+  ".woff2",
+]);
 const REQUIRED_CI_ORDER = [
   "npm run typecheck",
   "npm run lint",
@@ -218,6 +232,19 @@ export function checkStylesContent(css) {
 }
 
 /**
+ * Scan raw text content (including comments) for secret-like tokens.
+ */
+export function checkSecretsInContent(filePath, rawContent) {
+  const errors = [];
+  for (const { pattern, label } of SECRET_PATTERNS) {
+    if (pattern.test(rawContent)) {
+      errors.push(`${filePath}: possible hardcoded secret (${label})`);
+    }
+  }
+  return errors;
+}
+
+/**
  * Scan source code under src/ for Kora coupling, telemetry, secrets, and auto-download-exec patterns.
  */
 export function checkSourceContent(filePath, content) {
@@ -235,11 +262,7 @@ export function checkSourceContent(filePath, content) {
     errors.push(`${filePath}: forbidden telemetry/analytics token "${telemetryMatch[1]}"`);
   }
 
-  for (const { pattern, label } of SECRET_PATTERNS) {
-    if (pattern.test(cleaned)) {
-      errors.push(`${filePath}: possible hardcoded secret (${label})`);
-    }
-  }
+  errors.push(...checkSecretsInContent(filePath, content));
 
   const downloadExecPatterns = [
     /\b(Invoke-WebRequest|iwr|bitsadmin)\b/i,
@@ -326,6 +349,13 @@ export function checkCiWorkflowContent(yaml) {
     errors.push(".github/workflows/ci.yml: CI must never invoke deploy:local");
   }
 
+  if (/\bcontinue-on-error\s*:\s*true\b/i.test(activeText)) {
+    errors.push(".github/workflows/ci.yml: continue-on-error: true is forbidden");
+  }
+  if (/\bif\s*:\s*false\b/i.test(activeText)) {
+    errors.push(".github/workflows/ci.yml: if: false step skipping is forbidden");
+  }
+
   let prevIndex = -1;
   for (const gate of REQUIRED_CI_ORDER) {
     const idx = activeText.indexOf(gate);
@@ -335,6 +365,10 @@ export function checkCiWorkflowContent(yaml) {
       errors.push(`.github/workflows/ci.yml: gate "${gate}" is out of required order`);
     } else {
       prevIndex = idx;
+    }
+    const matchingLine = activeLines.find((line) => line.includes(gate));
+    if (matchingLine && /\|\|\s*true\b/.test(matchingLine)) {
+      errors.push(`.github/workflows/ci.yml: gate "${gate}" must not swallow failures with || true`);
     }
   }
 
@@ -371,17 +405,18 @@ export function checkFixturesDir(rootDir) {
       errors.push(`${rel}: forbidden fixture file`);
       continue;
     }
+    const ext = path.extname(fullPath).toLowerCase();
+    if (!ALLOWED_FIXTURE_EXTENSIONS.has(ext)) {
+      errors.push(`${rel}: disallowed fixture extension "${ext || "(none)"}"`);
+      continue;
+    }
     const size = statSync(fullPath).size;
     if (size > MAX_FIXTURE_BYTES) {
       errors.push(`${rel}: fixture exceeds ${MAX_FIXTURE_BYTES} bytes (${size})`);
       continue;
     }
     const text = readFileSync(fullPath, "utf8");
-    for (const { pattern, label } of SECRET_PATTERNS) {
-      if (pattern.test(text)) {
-        errors.push(`${rel}: possible secret in fixture (${label})`);
-      }
-    }
+    errors.push(...checkSecretsInContent(rel, text));
   }
   return errors;
 }
@@ -459,6 +494,19 @@ export function runAllChecks(rootDir, options = {}) {
   }
   errors.push(...checkTrackedFileList(trackedFiles));
 
+  for (const rawFile of trackedFiles) {
+    const rel = rawFile.replace(/\\/g, "/").trim();
+    if (!rel) continue;
+    const ext = path.extname(rel).toLowerCase();
+    if (BINARY_EXTENSIONS.has(ext)) continue;
+    const fullPath = path.join(rootDir, rel);
+    if (!existsSync(fullPath)) continue;
+    const stat = statSync(fullPath);
+    if (!stat.isFile() || stat.size > MAX_TRACKED_SCAN_BYTES) continue;
+    const text = readFileSync(fullPath, "utf8");
+    errors.push(...checkSecretsInContent(rel, text));
+  }
+
   const ciPath = path.join(rootDir, ".github", "workflows", "ci.yml");
   if (!existsSync(ciPath)) {
     errors.push(".github/workflows/ci.yml: missing file");
@@ -468,7 +516,8 @@ export function runAllChecks(rootDir, options = {}) {
 
   errors.push(...checkFixturesDir(rootDir));
 
-  return { ok: errors.length === 0, errors };
+  const uniqueErrors = Array.from(new Set(errors));
+  return { ok: uniqueErrors.length === 0, errors: uniqueErrors };
 }
 
 function main() {

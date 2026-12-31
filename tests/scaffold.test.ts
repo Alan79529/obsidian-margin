@@ -1,14 +1,18 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   checkCiWorkflowContent,
+  checkFixturesDir,
   checkManifestData,
   checkReadmeContent,
+  checkSecretsInContent,
   checkSourceContent,
   checkStylesContent,
   checkTrackedFileList,
+  checkVersionsData,
   runAllChecks,
   // @ts-expect-error -- untyped ESM rule-lint script
 } from "../scripts/check-rules.mjs";
@@ -59,10 +63,98 @@ describe("check-rules negative and positive cases", () => {
       checkSourceContent("src/a.ts", 'fetch("https://app.posthog.com/e");').length,
     ).toBeGreaterThan(0);
     expect(checkSourceContent("src/a.ts", `const k = "${fakeKey}";`).length).toBeGreaterThan(0);
+    expect(checkSourceContent("src/a.ts", `// leaked ${fakeKey}\nexport {};`).length).toBeGreaterThan(0);
+    expect(checkSourceContent("src/a.ts", `/* leaked ${fakeKey} */\nexport {};`).length).toBeGreaterThan(0);
     expect(checkSourceContent("src/a.ts", 'const cmd = "Invoke-WebRequest https://x";').length).toBeGreaterThan(0);
     expect(
       checkSourceContent("src/a.ts", 'fetch("https://api.deepseek.com/v1/chat/completions");'),
     ).toEqual([]);
+  });
+
+  it("rejects secrets in non-src tracked files via checkSecretsInContent and runAllChecks", () => {
+    const fakeBearer = "Bea" + "rer " + "b".repeat(24);
+    expect(checkSecretsInContent("README.md", fakeBearer).length).toBeGreaterThan(0);
+    expect(checkSecretsInContent("docs/example.md", `Authorization: ${fakeBearer}`).length).toBeGreaterThan(0);
+
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "lectio-rules-"));
+    try {
+      mkdirSync(path.join(tempRoot, "docs"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "manifest.json"),
+        readFileSync(path.join(repoRoot, "manifest.json")),
+      );
+      writeFileSync(
+        path.join(tempRoot, "versions.json"),
+        readFileSync(path.join(repoRoot, "versions.json")),
+      );
+      writeFileSync(
+        path.join(tempRoot, "styles.css"),
+        readFileSync(path.join(repoRoot, "styles.css")),
+      );
+      writeFileSync(
+        path.join(tempRoot, "README.md"),
+        readFileSync(path.join(repoRoot, "README.md")),
+      );
+      writeFileSync(
+        path.join(tempRoot, "README_zh-CN.md"),
+        readFileSync(path.join(repoRoot, "README_zh-CN.md")),
+      );
+      mkdirSync(path.join(tempRoot, ".github", "workflows"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, ".github", "workflows", "ci.yml"),
+        readFileSync(path.join(repoRoot, ".github", "workflows", "ci.yml")),
+      );
+      writeFileSync(path.join(tempRoot, "docs", "leak.md"), `token: ${fakeBearer}`);
+
+      const result = runAllChecks(tempRoot, {
+        trackedFiles: ["manifest.json", "docs/leak.md"],
+      }) as { ok: boolean; errors: string[] };
+      expect(result.ok).toBe(false);
+      expect(result.errors.some((e) => e.includes("docs/leak.md"))).toBe(true);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces fixture extension allowlist, size limit, and secret scan", () => {
+    const fakeKey = "sk-" + "c".repeat(24);
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "lectio-fixtures-"));
+    try {
+      const fixturesDir = path.join(tempRoot, "tests", "fixtures");
+      mkdirSync(fixturesDir, { recursive: true });
+
+      writeFileSync(path.join(fixturesDir, "sample.ndjson"), '{"type":"text-delta"}\n');
+      writeFileSync(path.join(fixturesDir, "sample.sse"), 'data: {"ok":true}\n\n');
+      expect(checkFixturesDir(tempRoot)).toEqual([]);
+
+      writeFileSync(path.join(fixturesDir, "note.md"), "# Vault note dump");
+      expect(checkFixturesDir(tempRoot).some((e: string) => e.includes("note.md"))).toBe(true);
+      rmSync(path.join(fixturesDir, "note.md"));
+
+      writeFileSync(path.join(fixturesDir, "data.json"), "{}");
+      expect(checkFixturesDir(tempRoot).some((e: string) => e.includes("data.json"))).toBe(true);
+      rmSync(path.join(fixturesDir, "data.json"));
+
+      writeFileSync(path.join(fixturesDir, ".env"), "FOO=bar");
+      expect(checkFixturesDir(tempRoot).some((e: string) => e.includes(".env"))).toBe(true);
+      rmSync(path.join(fixturesDir, ".env"));
+
+      writeFileSync(path.join(fixturesDir, "bad.txt"), `key=${fakeKey}`);
+      expect(checkFixturesDir(tempRoot).some((e: string) => e.includes("bad.txt"))).toBe(true);
+      rmSync(path.join(fixturesDir, "bad.txt"));
+
+      writeFileSync(path.join(fixturesDir, "huge.ndjson"), "a".repeat(512 * 1024 + 1));
+      expect(checkFixturesDir(tempRoot).some((e: string) => e.includes("huge.ndjson"))).toBe(true);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("validates versions.json against manifest.json", () => {
+    const manifest = { version: "0.1.0", minAppVersion: "1.5.0" };
+    expect(checkVersionsData({ "0.1.0": "1.5.0" }, manifest)).toEqual([]);
+    expect(checkVersionsData({ "0.1.0": "1.4.0" }, manifest).length).toBeGreaterThan(0);
+    expect(checkVersionsData({}, manifest).length).toBeGreaterThan(0);
   });
 
   it("rejects forbidden tracked files while allowing safe source files", () => {
@@ -114,6 +206,9 @@ describe("check-rules negative and positive cases", () => {
     expect(checkCiWorkflowContent(withDeploy).length).toBeGreaterThan(0);
     expect(checkCiWorkflowContent(withDeployScript).length).toBeGreaterThan(0);
     expect(checkCiWorkflowContent(outOfOrder).length).toBeGreaterThan(0);
+    expect(checkCiWorkflowContent(`${valid}\n      continue-on-error: true`).length).toBeGreaterThan(0);
+    expect(checkCiWorkflowContent(`${valid}\n      if: false`).length).toBeGreaterThan(0);
+    expect(checkCiWorkflowContent(valid.replace("npm run test", "npm run test || true")).length).toBeGreaterThan(0);
     expect(checkCiWorkflowContent(valid)).toEqual([]);
   });
 
