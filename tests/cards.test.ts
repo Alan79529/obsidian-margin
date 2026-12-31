@@ -280,6 +280,38 @@ describe("formatCardMarkdown", () => {
     expect(markdown).toContain("created: 1970-01-01");
     expect(markdown).toContain("# Title continued");
   });
+
+  it("escapes Unicode line separators, standalone CR, and control characters", () => {
+    const markdown = formatCardMarkdown(
+      makeCard({
+        sourcePath: "notes/lock\u2028s\u2029\u0085\r\u0001.md",
+        title: "Title\u2028continued\u2029\u0085\rnext\u0001line",
+        body: "Body",
+      }),
+    );
+
+    const lines = markdown.split("\n");
+    const sourceLine = lines.find((line) => line.startsWith("source:"));
+    const sourcePathLine = lines.find((line) => line.startsWith("source_path:"));
+    const headingLine = lines.find((line) => line.startsWith("# "));
+
+    expect(sourceLine).toBeDefined();
+    expect(sourcePathLine).toBeDefined();
+    expect(headingLine).toBeDefined();
+    expect(sourcePathLine).toContain("\\u2028");
+    expect(sourcePathLine).toContain("\\u2029");
+    expect(sourcePathLine).toContain("\\N");
+    expect(sourcePathLine).toContain("\\r");
+    expect(sourcePathLine).not.toContain("\u2028");
+    expect(sourcePathLine).not.toContain("\u2029");
+    expect(sourcePathLine).not.toContain("\u0085");
+    expect(sourcePathLine).not.toContain("\r");
+    expect(sourcePathLine).not.toContain("\u0001");
+    expect(headingLine).toBe("# Titlecontinued nextline");
+    expect(headingLine).not.toContain("\u2028");
+    expect(headingLine).not.toContain("\r");
+    expect(markdown).not.toMatch(/[\u0001\u0085\u2028\u2029]/);
+  });
 });
 
 describe("normalizeVaultFolderPath and sanitizeCardFilenameSlug", () => {
@@ -365,9 +397,20 @@ describe("writeDistilledCards", () => {
     const vault = new MemoryVault();
     await expect(writeDistilledCards(vault, "../escape", [makeCard()])).rejects.toThrow();
     await expect(writeDistilledCards(vault, "cards/../evil", [])).rejects.toThrow();
+    await expect(writeDistilledCards(vault, "cards/../escape", [makeCard()])).rejects.toThrow();
     expect(vault.writes).toEqual([]);
     expect(vault.files.size).toBe(0);
     expect(vault.folders.size).toBe(0);
+  });
+
+  it("allows a cards folder whose name contains .. without treating it as traversal", async () => {
+    const vault = new MemoryVault();
+    const written = await writeDistilledCards(vault, "study..cards", [makeCard()]);
+
+    expect(written).toHaveLength(1);
+    expect(written[0]?.path).toBe("study..cards/Mutex-ownership.md");
+    expect(vault.folders.has("study..cards")).toBe(true);
+    expect(vault.files.get("study..cards/Mutex-ownership.md")).toContain("# Mutex ownership");
   });
 
   it("returns [] for an empty card list after validating the folder", async () => {

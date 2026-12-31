@@ -58,8 +58,10 @@ Parsers are pure and incremental. Live CLI or HTTP output may be captured into R
 | Cancel/abort races leave the run in a terminal state and emit no late UI tokens | **unit**: state-machine tests: abort during first chunk, mid-stream, and after `done` |
 | `OpenAICompatibleBackend` cancel uses `AbortController` | **unit**: mocked `fetch` receives abort; reader loop exits |
 | HTTP 401 / 402 / 429 / timeout / offline map to friendly `TutorErrorCode` values | **unit**: mocked `fetch` table for each status and network failure |
-| Session `chatId` persisted per note path | **unit**: storage round-trip |
-| `vault.on('rename')` migrates `SessionRecord` keys | **unit**: rename old path → new path keeps `chatId`; old key gone |
+| Session `chatId` persisted per note path | **unit**: storage round-trip (`tests/sessions.test.ts`) |
+| `vault.on('rename')` migrates `SessionRecord` keys (file & folder) and `vault.on('delete')` drops deleted sessions | **unit**: rename old path → new path keeps `chatId` & turns; delete removes note/folder keys; turn cap bounds history (`tests/sessions.test.ts`) |
+| Rename/delete during streaming or card distillation never resurrects stale/deleted keys or saves stale card source paths | **unit**: pure state-machine tests for `ActiveRunTargetTracker` and `DistillationLifecycleController` (`tests/lifecycle.test.ts`) |
+| Distilled cards parse safely, escape YAML frontmatter, reject path traversal/reserved names, and avoid overwrites (`-2`, `-3`) | **unit**: parser, YAML escaping, vault-relative folder sanitization, collision suffixing, and `CardExportHookRegistry` tests (`tests/cards.test.ts`) |
 | `create-chat` then `--resume <chatId>` on subsequent turns | **unit**: mocked CLI argv for first run vs resume run |
 
 ## 4. Obsidian Native Aesthetics & Policy Compliance

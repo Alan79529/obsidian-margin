@@ -162,9 +162,14 @@ export default class LectioPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-        if (file instanceof TFile && file.extension === "md") {
+        const isMarkdownFile = file instanceof TFile && file.extension === "md";
+        const isFolder = !(file instanceof TFile);
+        if (!isMarkdownFile && !isFolder) {
+          return;
+        }
+        if (isMarkdownFile) {
           this.contextStore.handleNoteRename(oldPath, file.path, file.basename);
-        } else if (!(file instanceof TFile)) {
+        } else {
           const snap = this.contextStore.getSnapshot();
           const oldPrefix = `${oldPath}/`;
           if (snap.notePath && snap.notePath.startsWith(oldPrefix)) {
@@ -173,7 +178,9 @@ export default class LectioPlugin extends Plugin {
           }
         }
         if (this.sessionStore.migrateRename(oldPath, file.path)) {
-          void this.persistPluginData();
+          void this.persistPluginData().catch(() => {
+            // Non-fatal background session persistence error.
+          });
         }
         for (const view of this.getOpenLectioViews()) {
           view.handleNoteRename(oldPath, file.path);
@@ -192,7 +199,9 @@ export default class LectioPlugin extends Plugin {
           this.contextStore.handleNoteDelete(snap.notePath);
         }
         if (this.sessionStore.deleteNote(file.path)) {
-          void this.persistPluginData();
+          void this.persistPluginData().catch(() => {
+            // Non-fatal background session persistence error.
+          });
         }
         for (const view of this.getOpenLectioViews()) {
           view.handleNoteDelete(file.path);

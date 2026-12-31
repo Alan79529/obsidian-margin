@@ -9,6 +9,12 @@ import {
 import { type SessionStore, normalizeNotePath } from "../storage/sessions";
 import type { LectioSettings } from "../storage/settings";
 import {
+  ActiveRunTargetTracker,
+  DistillationLifecycleController,
+  isPathWithinScope,
+  rewriteScopedPath,
+} from "./sessionLifecycle";
+import {
   type AssistantTurnState,
   type ContextChipSnapshot,
   type ContextChipStore,
@@ -121,6 +127,8 @@ export class LectioView extends ItemView {
   private readonly modelDiscovery = new ModelDiscoveryController();
   private readonly runController = new RunLifecycleController();
   private readonly distillController = new RunLifecycleController();
+  private readonly runTargetTracker = new ActiveRunTargetTracker();
+  private readonly distillLifecycle = new DistillationLifecycleController();
   private readonly copyTimers = new Set<number>();
 
   private activeBackendId = "";
@@ -129,6 +137,7 @@ export class LectioView extends ItemView {
   private entries: TranscriptEntry[] = [];
   private activeAssistantEntry: AssistantTranscriptEntry | null = null;
   private activeDistillEntry: AssistantTranscriptEntry | null = null;
+  private activeDistillPanelEntry: AssistantTranscriptEntry | null = null;
   private isPreparingRun = false;
   private isPreparingDistill = false;
   private runCounter = 0;
@@ -206,6 +215,7 @@ export class LectioView extends ItemView {
     this.unsubscribeContext = null;
     this.clearCopyTimers();
     this.modelDiscovery.dispose();
+    this.distillLifecycle.close();
     await this.abortActiveRun();
     await this.runController.dispose();
     await this.distillController.dispose();
@@ -238,7 +248,7 @@ export class LectioView extends ItemView {
   }
 
   /**
-   * Update active transcript path references when a vault note or folder is renamed.
+   * Update active transcript, in-flight run target, and distillation source paths on rename.
    */
   handleNoteRename(oldPath: string, newPath: string): void {
     const oldNorm = normalizeNotePath(oldPath);
@@ -247,39 +257,38 @@ export class LectioView extends ItemView {
       return;
     }
 
-    const rewritePath = (current: string): string => {
-      const norm = normalizeNotePath(current);
-      if (norm === oldNorm) {
-        return newNorm;
-      }
-      if (norm.startsWith(`${oldNorm}/`)) {
-        return `${newNorm}/${norm.slice(oldNorm.length + 1)}`;
-      }
-      return current;
-    };
+    this.runTargetTracker.handleRename(oldNorm, newNorm);
+    this.distillLifecycle.handleRename(oldNorm, newNorm);
 
     if (this.transcriptNotePath.length > 0) {
-      this.transcriptNotePath = rewritePath(this.transcriptNotePath);
+      this.transcriptNotePath = rewriteScopedPath(this.transcriptNotePath, oldNorm, newNorm);
     }
     for (const entry of this.entries) {
       if (entry.kind === "assistant" && entry.sourcePath.length > 0) {
-        entry.sourcePath = rewritePath(entry.sourcePath);
+        entry.sourcePath = rewriteScopedPath(entry.sourcePath, oldNorm, newNorm);
       }
     }
   }
 
   /**
-   * Clear visible transcript if the currently displayed note (or its folder) is deleted while idle.
+   * Suppress stale session persistence / distillation and clear idle transcript on delete.
    */
   handleNoteDelete(deletedPath: string): void {
     const delNorm = normalizeNotePath(deletedPath);
     if (delNorm.length === 0) {
       return;
     }
-    const matchesTranscript =
-      this.transcriptNotePath === delNorm ||
-      this.transcriptNotePath.startsWith(`${delNorm}/`);
-    if (matchesTranscript && !this.isBusyStreaming() && !this.isDistilling()) {
+
+    this.runTargetTracker.handleDelete(delNorm);
+    this.distillLifecycle.handleDelete(delNorm);
+
+    if (
+      isPathWithinScope(this.transcriptNotePath, delNorm) &&
+      !this.isBusyStreaming() &&
+      !this.isDistilling()
+    ) {
+      this.distillLifecycle.close();
+      this.activeDistillPanelEntry = null;
       this.disposeTranscriptEntries();
       this.entries = [];
       this.transcriptNotePath = "";
@@ -329,11 +338,15 @@ export class LectioView extends ItemView {
   }
 
   private async abortDistillation(): Promise<void> {
-    const distillEntry = this.activeDistillEntry;
+    const distillEntry = this.activeDistillEntry ?? this.activeDistillPanelEntry;
     this.isPreparingDistill = false;
+    this.distillLifecycle.cancelDistill();
     await this.distillController.abortActiveRun();
     if (this.activeDistillEntry === distillEntry) {
       this.activeDistillEntry = null;
+    }
+    if (this.activeDistillPanelEntry === distillEntry) {
+      this.activeDistillPanelEntry = null;
     }
     if (distillEntry && !this.isClosed && distillEntry.distillContainerEl.isConnected) {
       distillEntry.distillContainerEl.empty();
@@ -518,7 +531,17 @@ export class LectioView extends ItemView {
   }
 
   private isDistilling(): boolean {
-    return this.isPreparingDistill || this.distillController.isStreaming();
+    return (
+      this.isPreparingDistill ||
+      this.distillController.isStreaming() ||
+      this.distillLifecycle.isBusy()
+    );
+  }
+
+  private persistSessionsSafely(): void {
+    void this.host.persistSessions().catch(() => {
+      // Non-fatal background persistence error; keep UI responsive.
+    });
   }
 
   private renderBackendOptions(): void {
@@ -849,6 +872,8 @@ export class LectioView extends ItemView {
       return;
     }
     const normPath = normalizeNotePath(notePath ?? "");
+    this.distillLifecycle.close();
+    this.activeDistillPanelEntry = null;
     this.disposeTranscriptEntries();
     this.entries = [];
     this.transcriptNotePath = normPath;
@@ -1080,6 +1105,7 @@ export class LectioView extends ItemView {
 
     this.appendUserMessage(mode, prompt);
     const assistantEntry = this.createAssistantMessage(runId, normNotePath, mode, prompt);
+    const runTargetToken = this.runTargetTracker.begin(normNotePath);
     this.activeAssistantEntry = assistantEntry;
     this.isPreparingRun = true;
     this.syncComposerControls();
@@ -1094,6 +1120,7 @@ export class LectioView extends ItemView {
     }
 
     if (this.isClosed || !this.isPreparingRun || this.activeAssistantEntry !== assistantEntry) {
+      this.runTargetTracker.end(runTargetToken);
       assistantEntry.renderer.dispose();
       return;
     }
@@ -1130,13 +1157,17 @@ export class LectioView extends ItemView {
           },
           onDone: async (doneState) => {
             await assistantEntry.renderer.flush();
+            const persistTarget = this.runTargetTracker.getPersistTarget(runTargetToken);
+            if (!persistTarget) {
+              return;
+            }
             let shouldPersist = false;
-            if (doneState.sessionId && normNotePath.length > 0) {
-              this.host.sessionStore.setChatId(normNotePath, backend.id, doneState.sessionId);
+            if (doneState.sessionId) {
+              this.host.sessionStore.setChatId(persistTarget, backend.id, doneState.sessionId);
               shouldPersist = true;
             }
-            if (doneState.text.length > 0 && normNotePath.length > 0) {
-              this.host.sessionStore.appendTurn(normNotePath, {
+            if (doneState.text.length > 0) {
+              this.host.sessionStore.appendTurn(persistTarget, {
                 mode,
                 userPrompt: prompt,
                 assistantText: doneState.text,
@@ -1145,7 +1176,7 @@ export class LectioView extends ItemView {
               shouldPersist = true;
             }
             if (shouldPersist) {
-              void this.host.persistSessions();
+              this.persistSessionsSafely();
             }
           },
           onError: async (errorState) => {
@@ -1157,6 +1188,7 @@ export class LectioView extends ItemView {
         },
       });
     } finally {
+      this.runTargetTracker.end(runTargetToken);
       assistantEntry.renderer.dispose();
       if (this.activeAssistantEntry === assistantEntry) {
         this.activeAssistantEntry = null;
@@ -1191,8 +1223,24 @@ export class LectioView extends ItemView {
       return;
     }
 
-    const sourcePath = entry.sourcePath || this.host.contextStore.getSnapshot().notePath || "Untitled.md";
-    const normSourcePath = normalizeNotePath(sourcePath);
+    const initialSourcePath =
+      entry.sourcePath || this.host.contextStore.getSnapshot().notePath || "";
+    const normSourcePath = normalizeNotePath(initialSourcePath);
+    const generation = this.distillLifecycle.beginDistill(normSourcePath);
+    if (generation === null) {
+      return;
+    }
+
+    if (
+      this.activeDistillPanelEntry &&
+      this.activeDistillPanelEntry !== entry &&
+      this.activeDistillPanelEntry.distillContainerEl.isConnected
+    ) {
+      this.activeDistillPanelEntry.distillContainerEl.empty();
+      this.activeDistillPanelEntry.distillContainerEl.style.display = "none";
+    }
+    this.activeDistillPanelEntry = entry;
+
     const storedTurns =
       normSourcePath.length > 0 ? this.host.sessionStore.getTurns(normSourcePath) : [];
     const focusTurn = { userPrompt: entry.userPrompt, assistantText: entry.state.text };
@@ -1205,7 +1253,7 @@ export class LectioView extends ItemView {
         : [focusTurn];
 
     const distillPrompt = buildDistillationPrompt({
-      notePath: sourcePath,
+      notePath: normSourcePath || "Untitled.md",
       mode: entry.mode,
       turns: turnsForPrompt,
       focusTurn,
@@ -1230,15 +1278,39 @@ export class LectioView extends ItemView {
       }
     }
 
+    const afterReadState = this.distillLifecycle.getState();
     if (
       this.isClosed ||
       !this.isPreparingDistill ||
       this.activeDistillEntry !== entry ||
+      afterReadState.generation !== generation ||
       !entry.distillContainerEl.isConnected
     ) {
+      this.isPreparingDistill = false;
+      if (this.activeDistillEntry === entry) {
+        this.activeDistillEntry = null;
+      }
+      if (!this.isClosed) {
+        this.syncComposerControls();
+      }
       return;
     }
     this.isPreparingDistill = false;
+
+    if (afterReadState.sourceDeleted) {
+      this.distillLifecycle.completeDistill(generation, []);
+      if (this.activeDistillEntry === entry) {
+        this.activeDistillEntry = null;
+      }
+      this.renderDistillMessage(
+        entry,
+        generation,
+        this.distillLifecycle.getState().errorMessage ?? "源笔记已删除，已取消生成卡片。",
+        false,
+      );
+      this.syncComposerControls();
+      return;
+    }
 
     const secrets = this.host.getConfiguredSecrets();
     let finalState: AssistantTurnState | null = null;
@@ -1249,7 +1321,7 @@ export class LectioView extends ItemView {
         extraSecrets: secrets,
         request: {
           runId,
-          notePath: sourcePath,
+          notePath: afterReadState.sourcePath || "Untitled.md",
           noteBody,
           mode: entry.mode,
           userPrompt: distillPrompt,
@@ -1274,33 +1346,53 @@ export class LectioView extends ItemView {
       }
     }
 
-    if (this.isClosed || !entry.distillContainerEl.isConnected || !finalState) {
+    if (
+      this.isClosed ||
+      !entry.distillContainerEl.isConnected ||
+      !finalState ||
+      this.distillLifecycle.getState().generation !== generation
+    ) {
       return;
     }
 
     if (finalState.status === "cancelled") {
+      this.distillLifecycle.cancelDistill(generation);
       entry.distillContainerEl.empty();
       entry.distillContainerEl.style.display = "none";
+      this.syncComposerControls();
       return;
     }
 
     if (finalState.status === "error") {
       const err = finalState.error ?? formatFriendlyError("unknown", "Card distillation failed.");
-      this.renderDistillMessage(entry, `${err.title}: ${err.message}`, true);
+      const message = `${err.title}: ${err.message}`;
+      this.distillLifecycle.failDistill(generation, message);
+      this.renderDistillMessage(entry, generation, message, true);
+      this.syncComposerControls();
       return;
     }
 
-    const cards = parseDistilledCards(finalState.text, sourcePath, entry.mode);
+    const liveSourcePath = this.distillLifecycle.getState().sourcePath || "Untitled.md";
+    const cards = parseDistilledCards(finalState.text, liveSourcePath, entry.mode);
     if (cards.length === 0) {
-      this.renderDistillMessage(
-        entry,
-        "未能解析出有效卡片，请重试或补充对话后再沉淀。",
-        true,
-      );
+      const message = "未能解析出有效卡片，请重试或补充对话后再沉淀。";
+      this.distillLifecycle.failDistill(generation, message);
+      this.renderDistillMessage(entry, generation, message, true);
+      this.syncComposerControls();
       return;
     }
 
-    this.renderDistillPreview(entry, cards);
+    const accepted = this.distillLifecycle.completeDistill(generation, cards);
+    if (!accepted) {
+      const errorMsg =
+        this.distillLifecycle.getState().errorMessage ?? "源笔记已删除，已取消生成卡片。";
+      this.renderDistillMessage(entry, generation, errorMsg, false);
+      this.syncComposerControls();
+      return;
+    }
+
+    this.renderDistillPreview(entry, generation, this.distillLifecycle.getState().cards);
+    this.syncComposerControls();
     this.scrollTranscriptToBottom(false);
   }
 
@@ -1327,6 +1419,7 @@ export class LectioView extends ItemView {
 
   private renderDistillMessage(
     entry: AssistantTranscriptEntry,
+    generation: number,
     message: string,
     allowRetry: boolean,
   ): void {
@@ -1355,12 +1448,21 @@ export class LectioView extends ItemView {
       attr: { type: "button" },
     });
     closeBtn.addEventListener("click", () => {
+      this.distillLifecycle.close(generation);
+      if (this.activeDistillPanelEntry === entry) {
+        this.activeDistillPanelEntry = null;
+      }
       container.empty();
       container.style.display = "none";
+      this.syncComposerControls();
     });
   }
 
-  private renderDistillPreview(entry: AssistantTranscriptEntry, cards: DistilledCard[]): void {
+  private renderDistillPreview(
+    entry: AssistantTranscriptEntry,
+    generation: number,
+    cards: readonly DistilledCard[],
+  ): void {
     const container = entry.distillContainerEl;
     container.empty();
     container.style.display = "";
@@ -1372,7 +1474,7 @@ export class LectioView extends ItemView {
       body: card.body,
     }));
 
-    const cardsFolder = this.host.getSettings().cardsFolder || "cards";
+    const resolveCardsFolder = (): string => this.host.getSettings().cardsFolder || "cards";
     const panel = container.createDiv({ cls: "lectio-distill-panel" });
 
     const header = panel.createDiv({ cls: "lectio-distill-header" });
@@ -1380,24 +1482,31 @@ export class LectioView extends ItemView {
     headerTitle.createSpan({ text: "沉淀卡片预览" });
     const countBadge = headerTitle.createSpan({ cls: "lectio-distill-count" });
 
+    const closePreview = (): void => {
+      this.distillLifecycle.close(generation);
+      if (this.activeDistillPanelEntry === entry) {
+        this.activeDistillPanelEntry = null;
+      }
+      container.empty();
+      container.style.display = "none";
+      this.syncComposerControls();
+    };
+
     const closeBtn = header.createEl("button", {
       cls: "lectio-icon-btn",
       attr: { type: "button", "aria-label": "关闭预览", title: "关闭预览" },
     });
     setIcon(closeBtn, "x");
-    closeBtn.addEventListener("click", () => {
-      container.empty();
-      container.style.display = "none";
-    });
+    closeBtn.addEventListener("click", closePreview);
 
     const listEl = panel.createDiv({ cls: "lectio-distill-list" });
     const inlineErrorEl = panel.createDiv({ cls: "lectio-distill-inline-error" });
     inlineErrorEl.style.display = "none";
 
     const footer = panel.createDiv({ cls: "lectio-distill-footer" });
-    footer.createSpan({
+    const folderHintEl = footer.createSpan({
       cls: "lectio-distill-folder-hint",
-      text: `目录：${cardsFolder}/`,
+      text: `目录：${resolveCardsFolder()}/`,
     });
 
     const footerActions = footer.createDiv({ cls: "lectio-distill-footer-actions" });
@@ -1406,26 +1515,28 @@ export class LectioView extends ItemView {
       text: "取消",
       attr: { type: "button" },
     });
-    cancelBtn.addEventListener("click", () => {
-      container.empty();
-      container.style.display = "none";
-    });
+    cancelBtn.addEventListener("click", closePreview);
 
     const saveBtn = footerActions.createEl("button", {
       cls: "lectio-btn-primary lectio-distill-save-btn",
-      text: `保存到 ${cardsFolder}/`,
+      text: `保存到 ${resolveCardsFolder()}/`,
       attr: { type: "button" },
     });
 
-    let isSaving = false;
     const syncPreviewControls = (): void => {
+      const state = this.distillLifecycle.getState();
+      const saving = state.generation === generation && state.phase === "saving";
+      const targetFolder = resolveCardsFolder();
       const selectedValidCount = drafts.filter(
         (draft) =>
           draft.selected && draft.title.trim().length > 0 && draft.body.trim().length > 0,
       ).length;
       countBadge.textContent = `已选 ${selectedValidCount} / ${drafts.length}`;
-      saveBtn.disabled = isSaving || selectedValidCount === 0;
-      saveBtn.textContent = isSaving ? "保存中…" : `保存到 ${cardsFolder}/`;
+      folderHintEl.textContent = `目录：${targetFolder}/`;
+      saveBtn.disabled = saving || selectedValidCount === 0;
+      saveBtn.textContent = saving ? "保存中…" : `保存到 ${targetFolder}/`;
+      cancelBtn.disabled = saving;
+      closeBtn.disabled = saving;
     };
 
     drafts.forEach((draft, index) => {
@@ -1478,9 +1589,17 @@ export class LectioView extends ItemView {
     syncPreviewControls();
 
     saveBtn.addEventListener("click", () => {
-      if (isSaving) {
+      const liveState = this.distillLifecycle.getState();
+      if (liveState.generation !== generation) {
         return;
       }
+      if (liveState.sourceDeleted) {
+        inlineErrorEl.textContent = "保存失败：源笔记已删除，请关闭预览。";
+        inlineErrorEl.style.display = "";
+        return;
+      }
+
+      const liveSourcePath = liveState.sourcePath;
       const cardsToSave: DistilledCard[] = drafts
         .filter(
           (draft) =>
@@ -1488,6 +1607,7 @@ export class LectioView extends ItemView {
         )
         .map((draft) => ({
           ...draft.card,
+          sourcePath: liveSourcePath || draft.card.sourcePath,
           title: draft.title.trim(),
           body: draft.body.trim(),
           createdAt: Date.now(),
@@ -1496,36 +1616,51 @@ export class LectioView extends ItemView {
         return;
       }
 
-      isSaving = true;
+      const saveToken = this.distillLifecycle.beginSave(generation);
+      if (saveToken === null) {
+        return;
+      }
       inlineErrorEl.style.display = "none";
       syncPreviewControls();
+      this.syncComposerControls();
 
       void this.host
         .writeDistilledCards(cardsToSave)
         .then((written) => {
-          if (this.isClosed || !container.isConnected) {
+          const committed = this.distillLifecycle.completeSave(
+            generation,
+            saveToken,
+            written.map((item) => item.path),
+          );
+          if (!committed || this.isClosed || !container.isConnected) {
             return;
           }
-          const targetFolder = this.host.getSettings().cardsFolder || "cards";
+          const targetFolder = resolveCardsFolder();
           new Notice(`Lectio: 已保存 ${written.length} 张卡片到 ${targetFolder}/`);
-          this.renderDistillSaved(entry, written);
+          this.renderDistillSaved(entry, generation, written);
         })
         .catch((error) => {
-          isSaving = false;
-          if (this.isClosed || !container.isConnected) {
-            return;
-          }
           const raw = error instanceof Error ? error.message : String(error);
           const friendly = formatFriendlyError("unknown", raw, this.host.getConfiguredSecrets());
+          const applied = this.distillLifecycle.failSave(generation, saveToken, friendly.message);
+          if (!applied || this.isClosed || !inlineErrorEl.isConnected) {
+            return;
+          }
           inlineErrorEl.textContent = `保存失败：${friendly.message}`;
           inlineErrorEl.style.display = "";
           syncPreviewControls();
+        })
+        .finally(() => {
+          if (!this.isClosed) {
+            this.syncComposerControls();
+          }
         });
     });
   }
 
   private renderDistillSaved(
     entry: AssistantTranscriptEntry,
+    generation: number,
     written: WrittenCardResult[],
   ): void {
     const container = entry.distillContainerEl;
@@ -1545,8 +1680,13 @@ export class LectioView extends ItemView {
     });
     setIcon(closeBtn, "x");
     closeBtn.addEventListener("click", () => {
+      this.distillLifecycle.close(generation);
+      if (this.activeDistillPanelEntry === entry) {
+        this.activeDistillPanelEntry = null;
+      }
       container.empty();
       container.style.display = "none";
+      this.syncComposerControls();
     });
 
     const linksEl = panel.createDiv({ cls: "lectio-distill-saved-links" });
@@ -1605,7 +1745,7 @@ export class LectioView extends ItemView {
     this.entries = [];
     const notePath = this.host.contextStore.getSnapshot().notePath ?? this.transcriptNotePath;
     if (notePath.length > 0 && this.host.sessionStore.clearNote(notePath)) {
-      void this.host.persistSessions();
+      this.persistSessionsSafely();
     }
     this.setError(null);
     this.transcriptEl.empty();

@@ -99,12 +99,16 @@ function cardsFromJsonValue(value: unknown): unknown[] {
   return [];
 }
 
-function normalizeCardTitle(title: string): string {
-  return title
-    .replace(/^#+\s*/, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\n+/g, " ")
+function sanitizeSingleLineText(value: string): string {
+  return value
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[\u0085\u2028\u2029]/g, "")
     .trim();
+}
+
+function normalizeCardTitle(title: string): string {
+  return sanitizeSingleLineText(title.replace(/^#+\s*/, ""));
 }
 
 function normalizeCardBody(body: string): string {
@@ -269,11 +273,15 @@ function escapeYamlDoubleQuoted(value: string): string {
     .replace(/"/g, '\\"')
     .replace(/\n/g, "\\n")
     .replace(/\r/g, "\\r")
-    .replace(/\t/g, "\\t");
+    .replace(/\t/g, "\\t")
+    .replace(/\u0085/g, "\\N")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
 }
 
 function singleLineTitle(title: string): string {
-  return title.replace(/\r\n/g, "\n").replace(/\n+/g, " ").trim();
+  return sanitizeSingleLineText(title);
 }
 
 function isWindowsReservedDeviceName(value: string): boolean {
@@ -477,7 +485,10 @@ export async function writeDistilledCards(
     if (!chosenPath) {
       throw new Error("unable to allocate a unique card filename");
     }
-    if (!chosenPath.startsWith(`${normalizedFolder}/`) || chosenPath.includes("..")) {
+    if (
+      !chosenPath.startsWith(`${normalizedFolder}/`) ||
+      chosenPath.split("/").some((segment) => segment === "..")
+    ) {
       throw new Error("card path escaped the cards folder");
     }
 
