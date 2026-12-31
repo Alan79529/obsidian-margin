@@ -26,9 +26,13 @@ import {
 } from "./tmpContext";
 
 const MAX_STDERR_BYTES = 16 * 1024;
+const MAX_SHORT_STDOUT_BYTES = 256 * 1024;
 const DEFAULT_KILL_GRACE_MS = 250;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const SAFE_CHAT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+// Reject cmd.exe command separators, redirection, grouping, quotes, and variable expansion tokens
+// when launching a Windows `.cmd`/`.bat` fallback wrapper through `cmd.exe /d /s /c`.
+const UNSAFE_WINDOWS_CMD_CHARS = /[\r\n\0"&|<>^%!()`;]/;
 
 export interface CursorCliSpawnLike {
   pid?: number;
@@ -74,20 +78,27 @@ interface CommandCaptureResult {
 
 interface AbortBridge {
   aborted: boolean;
-  onAbort(listener: () => void): () => void;
+  onAbort(listener: () => void | Promise<void>): () => void;
 }
 
-function createAbortBridge(): { bridge: AbortBridge; trigger(): void } {
+interface SpawnInvocation {
+  command: string;
+  args: string[];
+  options: SpawnOptions;
+}
+
+function createAbortBridge(): { bridge: AbortBridge; trigger(): Promise<void> } {
   let aborted = false;
-  const listeners = new Set<() => void>();
+  let triggerPromise: Promise<void> | undefined;
+  const listeners = new Set<() => void | Promise<void>>();
   return {
     bridge: {
       get aborted(): boolean {
         return aborted;
       },
-      onAbort(listener: () => void): () => void {
+      onAbort(listener: () => void | Promise<void>): () => void {
         if (aborted) {
-          listener();
+          void Promise.resolve(listener());
           return () => {};
         }
         listeners.add(listener);
@@ -96,15 +107,21 @@ function createAbortBridge(): { bridge: AbortBridge; trigger(): void } {
         };
       },
     },
-    trigger(): void {
-      if (aborted) {
-        return;
+    trigger(): Promise<void> {
+      if (triggerPromise) {
+        return triggerPromise;
       }
       aborted = true;
-      for (const listener of Array.from(listeners)) {
-        listener();
-      }
+      const pending = Array.from(listeners).map((listener) =>
+        Promise.resolve()
+          .then(() => listener())
+          .catch(() => {
+            // Best-effort abort listener cleanup.
+          }),
+      );
       listeners.clear();
+      triggerPromise = Promise.all(pending).then(() => undefined);
+      return triggerPromise;
     },
   };
 }
@@ -180,7 +197,7 @@ export function defaultRunTaskkill(pid: number): Promise<void> {
   });
 }
 
-function fallbackNeedsShell(command: string, platform: NodeJS.Platform): boolean {
+function fallbackNeedsWindowsCmd(command: string, platform: NodeJS.Platform): boolean {
   if (platform !== "win32") {
     return false;
   }
@@ -189,6 +206,28 @@ function fallbackNeedsShell(command: string, platform: NodeJS.Platform): boolean
     return true;
   }
   return !lower.endsWith(".exe");
+}
+
+function quoteSafeWindowsCmdToken(token: string, label: string): string {
+  if (UNSAFE_WINDOWS_CMD_CHARS.test(token)) {
+    throw new Error(
+      `Unsafe Windows shell metacharacter in Cursor CLI ${label} on fallback wrapper path`,
+    );
+  }
+  return `"${token}"`;
+}
+
+/**
+ * Build a safe `cmd.exe /d /s /c` verbatim invocation for Windows `.cmd` fallback wrappers
+ * without using `shell: true`, rejecting any shell metacharacters that could escape `--mode ask`.
+ */
+export function buildSafeWindowsFallbackCommandLine(
+  command: string,
+  args: readonly string[],
+): string {
+  const quotedCommand = quoteSafeWindowsCmdToken(command, "command");
+  const quotedArgs = args.map((arg, index) => quoteSafeWindowsCmdToken(arg, `arg[${index}]`));
+  return `"${[quotedCommand, ...quotedArgs].join(" ")}"`;
 }
 
 function appendBounded(current: string, chunk: string, maxBytes: number): string {
@@ -282,17 +321,43 @@ export class CursorCliBackend implements TutorBackend {
     });
   }
 
-  private buildSpawnOptions(launch: CursorLaunchResolution): SpawnOptions {
-    return {
+  private buildSpawnInvocation(
+    launch: CursorLaunchResolution,
+    argv: readonly string[],
+  ): SpawnInvocation {
+    const env = buildCursorEnv(this.baseEnv, {
+      useSystemProxy: this.config.useSystemProxy === true,
+      isDirectLaunch: launch.kind === "direct",
+      platform: this.platform,
+    });
+    const baseOptions: SpawnOptions = {
       cwd: this.config.cwd ?? this.config.vaultRoot,
-      env: buildCursorEnv(this.baseEnv, {
-        useSystemProxy: this.config.useSystemProxy === true,
-        isDirectLaunch: launch.kind === "direct",
-        platform: this.platform,
-      }),
-      shell: launch.kind === "direct" ? false : fallbackNeedsShell(launch.command, this.platform),
+      env,
+      shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+    };
+
+    if (launch.kind === "fallback" && fallbackNeedsWindowsCmd(launch.command, this.platform)) {
+      const cmdExe = this.baseEnv.ComSpec?.trim() || "cmd.exe";
+      const commandLine = buildSafeWindowsFallbackCommandLine(launch.command, [
+        ...launch.prefixArgs,
+        ...argv,
+      ]);
+      return {
+        command: cmdExe,
+        args: ["/d", "/s", "/c", commandLine],
+        options: {
+          ...baseOptions,
+          windowsVerbatimArguments: true,
+        },
+      };
+    }
+
+    return {
+      command: launch.command,
+      args: [...launch.prefixArgs, ...argv],
+      options: baseOptions,
     };
   }
 
@@ -380,11 +445,8 @@ export class CursorCliBackend implements TutorBackend {
       let unsubscribeAbort = (): void => {};
 
       try {
-        child = this.spawnFn(
-          launch.command,
-          [...launch.prefixArgs, ...argv],
-          this.buildSpawnOptions(launch),
-        );
+        const invocation = this.buildSpawnInvocation(launch, argv);
+        child = this.spawnFn(invocation.command, invocation.args, invocation.options);
       } catch (error) {
         clearTimeout(timeoutHandle);
         resolve({
@@ -397,15 +459,15 @@ export class CursorCliBackend implements TutorBackend {
       }
 
       if (abortBridge) {
-        unsubscribeAbort = abortBridge.onAbort(() => {
-          void this.killProcess(child, launch, () => finished).finally(() => {
-            finish({ exitCode: null, stdout, stderr });
-          });
+        unsubscribeAbort = abortBridge.onAbort(async () => {
+          await this.killProcess(child, launch, () => finished);
+          finish({ exitCode: null, stdout, stderr });
         });
       }
 
       child.stdout?.on("data", (chunk: Buffer | string) => {
-        stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        stdout = appendBounded(stdout, text, MAX_SHORT_STDOUT_BYTES);
       });
       child.stderr?.on("data", (chunk: Buffer | string) => {
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -502,6 +564,7 @@ export class CursorCliBackend implements TutorBackend {
     let activeChild: CursorCliSpawnLike | undefined;
     let childExited = false;
     let cleanupPromise: Promise<void> | undefined;
+    let terminateChildPromise: Promise<void> | undefined;
     let abortPromise: Promise<void> | undefined;
 
     const cleanupTmp = (): Promise<void> => {
@@ -513,6 +576,19 @@ export class CursorCliBackend implements TutorBackend {
       return cleanupPromise;
     };
 
+    const terminateActiveChild = (): Promise<void> => {
+      if (!activeChild || childExited) {
+        return Promise.resolve();
+      }
+      if (!terminateChildPromise) {
+        const child = activeChild;
+        terminateChildPromise = this.killProcess(child, launch, () => childExited).catch(() => {
+          // Best-effort process teardown.
+        });
+      }
+      return terminateChildPromise;
+    };
+
     const emitEvent = (event: TutorStreamEvent): void => {
       if (aborted || terminated) {
         return;
@@ -520,7 +596,11 @@ export class CursorCliBackend implements TutorBackend {
       queue.push(event);
       if (event.type === "done" || event.type === "error") {
         terminated = true;
-        void cleanupTmp().finally(() => {
+        const teardown =
+          event.type === "error"
+            ? Promise.all([terminateActiveChild(), cleanupTmp()])
+            : cleanupTmp();
+        void teardown.finally(() => {
           queue.close();
         });
       }
@@ -534,12 +614,10 @@ export class CursorCliBackend implements TutorBackend {
       terminated = true;
       parser.cancel();
       queue.close();
-      triggerAbortBridge();
 
       abortPromise = (async () => {
-        if (activeChild && !childExited) {
-          await this.killProcess(activeChild, launch, () => childExited);
-        }
+        await triggerAbortBridge();
+        await terminateActiveChild();
         await cleanupTmp();
       })();
       return abortPromise;
@@ -581,11 +659,8 @@ export class CursorCliBackend implements TutorBackend {
 
           let child: CursorCliSpawnLike;
           try {
-            child = this.spawnFn(
-              launch.command,
-              [...launch.prefixArgs, ...argv],
-              this.buildSpawnOptions(launch),
-            );
+            const invocation = this.buildSpawnInvocation(launch, argv);
+            child = this.spawnFn(invocation.command, invocation.args, invocation.options);
           } catch (error) {
             const mapped = buildFriendlySpawnError(error, extraSecrets);
             emitEvent({ type: "error", code: mapped.code, message: mapped.message });
@@ -596,7 +671,7 @@ export class CursorCliBackend implements TutorBackend {
           activeChild = child;
 
           if (aborted) {
-            void this.killProcess(child, launch, () => childExited).finally(finish);
+            void terminateActiveChild().finally(finish);
             return;
           }
 

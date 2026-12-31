@@ -198,10 +198,12 @@ function resolveHopTarget(
   invokedPath: string,
   platformPath: path.PlatformPath,
 ): string {
-  if (platformPath.isAbsolute(invokedPath)) {
-    return platformPath.normalize(invokedPath);
+  const wrapperDir = platformPath.dirname(wrapperPath);
+  const expanded = invokedPath.replace(/^%~dp0/i, `${wrapperDir}${platformPath.sep}`);
+  if (platformPath.isAbsolute(expanded)) {
+    return platformPath.normalize(expanded);
   }
-  return platformPath.normalize(platformPath.join(platformPath.dirname(wrapperPath), invokedPath));
+  return platformPath.normalize(platformPath.join(wrapperDir, expanded));
 }
 
 function samePath(left: string, right: string, platform: NodeJS.Platform): boolean {

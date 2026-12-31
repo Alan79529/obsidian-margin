@@ -13,6 +13,7 @@ import {
   stripForbiddenCursorArgs,
 } from "../src/backends/cursor/argv";
 import {
+  buildSafeWindowsFallbackCommandLine,
   CursorCliBackend,
   type CursorCliSpawnLike,
 } from "../src/backends/cursor/CursorCliBackend";
@@ -161,9 +162,14 @@ describe("Core registry, learning modes, and redaction", () => {
     expect(doc).not.toContain(fakeKey);
     expect(doc).not.toContain("b".repeat(24));
     expect(doc).toContain("[REDACTED]");
-    expect(maskSecret(fakeKey)).not.toContain(fakeKey);
+    expect(maskSecret(fakeKey)).toBe("••••••••");
+    expect(maskSecret(fakeKey)).not.toContain("sk-");
     expect(maskSecret("")).toBe("");
-    expect(redactSecrets(`http://user:pass@127.0.0.1:7897`)).toBe("http://[REDACTED]@127.0.0.1:7897");
+    expect(redactSecrets("http://user:pass@127.0.0.1:7897")).toBe("http://[REDACTED]@127.0.0.1:7897");
+    expect(redactSecrets("socks5://user:pass@127.0.0.1:7897")).toBe("socks5://[REDACTED]@127.0.0.1:7897");
+    expect(redactSecrets("socks5h://u:p@proxy.local:1080")).toBe("socks5h://[REDACTED]@proxy.local:1080");
+    expect(redactSecrets("Authorization: Basic dXNlcjpwYXNz")).toBe("Authorization: Basic [REDACTED]");
+    expect(redactSecrets("Authorization: CustomRawSecretToken")).toBe("Authorization: [REDACTED]");
   });
 });
 
@@ -310,6 +316,32 @@ describe("Cursor CLI resolver (direct node.exe + index.js and fallback)", () => 
       rootDir: "C:\\Users\\LEE\\AppData\\Local\\cursor-agent",
     });
   });
+
+  it("expands %~dp0 in one-hop .cmd wrappers", () => {
+    const wrapperPath = "D:\\APP\\bin\\agent.cmd";
+    const existing = new Set([
+      wrapperPath,
+      "D:\\APP\\bin\\nested\\node.exe",
+      "D:\\APP\\bin\\nested\\index.js",
+    ]);
+
+    const res = resolveCursorLaunch({
+      deps: {
+        platform: "win32",
+        env: { PATH: "D:\\APP\\bin" },
+        existsSync: (p) => existing.has(p),
+        isDirectory: () => false,
+        readdirSync: () => [],
+        readFileSync: () => '@echo off\r\n"%~dp0nested\\agent.cmd" %*\r\n',
+      },
+    });
+    expect(res).toEqual({
+      kind: "direct",
+      command: "D:\\APP\\bin\\nested\\node.exe",
+      prefixArgs: ["D:\\APP\\bin\\nested\\index.js"],
+      rootDir: "D:\\APP\\bin\\nested",
+    });
+  });
 });
 
 describe("Cursor CLI argv and proxy env hygiene", () => {
@@ -377,6 +409,22 @@ describe("Cursor CLI argv and proxy env hygiene", () => {
     expect(withOptIn).toContain("D:\\external\\repo");
 
     expect(() => buildCursorPrompt("D:\\bad\npath.md")).toThrow();
+    expect(() => buildCursorPrompt('D:\\bad"quote.md')).toThrow();
+    expect(() =>
+      buildCursorArgv({
+        modelId: "auto & calc",
+        tmpContextPath: "D:\\vault\\.obsidian\\plugins\\lectio\\.tmp\\run-1.md",
+      }),
+    ).toThrow();
+    expect(() =>
+      buildSafeWindowsFallbackCommandLine("agent.cmd", ["--mode", "ask", "C:\\bad&dir"]),
+    ).toThrow();
+    expect(() =>
+      buildSafeWindowsFallbackCommandLine("agent.cmd", ["--mode", "ask", "%COMSPEC%"]),
+    ).toThrow();
+    expect(
+      buildSafeWindowsFallbackCommandLine("agent.cmd", ["--mode", "ask", "D:\\my vault\\run-1.md"]),
+    ).toBe('""agent.cmd" "--mode" "ask" "D:\\my vault\\run-1.md""');
   });
 
   it("builds direct-by-default proxy env + NODE_COMPILE_CACHE and opt-in useSystemProxy", () => {
@@ -750,9 +798,49 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
     expect(taskkillPids).toEqual([9001]);
     expect(existsSync(path.join(tmpDir, "run-direct-abort.md"))).toBe(false);
 
-    // 2. Abort while create-chat is still running -> never spawns --print, cleans up .tmp/
-    const spawnedArgvs: Array<readonly string[]> = [];
+    // 2. Abort while create-chat is still running on Windows fallback -> awaits taskkill BEFORE abort() resolves, never spawns --print, cleans up .tmp/
+    const spawnedCalls: Array<{ cmd: string; args: readonly string[]; options: SpawnOptions }> = [];
+    let taskkillCompleted = false;
     const createChatBackend = new CursorCliBackend(
+      { vaultRoot, killGraceMs: 5 },
+      {
+        platform: "win32",
+        resolveLaunch: () => ({
+          kind: "fallback",
+          command: "agent.cmd",
+          prefixArgs: [],
+        }),
+        runTaskkill: async (pid) => {
+          expect(pid).toBe(9002);
+          await new Promise((r) => setTimeout(r, 20));
+          taskkillCompleted = true;
+        },
+        spawn: (cmd, args, options) => {
+          spawnedCalls.push({ cmd, args, options });
+          return new MockChildProcess(9002, false);
+        },
+      },
+    );
+
+    const h2 = await createChatBackend.start(createSampleRequest({ runId: "run-abort-create-chat" }));
+    await new Promise((r) => setTimeout(r, 10));
+    await h2.abort();
+    expect(taskkillCompleted).toBe(true);
+    expect(spawnedCalls).toHaveLength(1);
+    expect(spawnedCalls[0]?.options.shell).toBe(false);
+    expect(spawnedCalls[0]?.options.windowsHide).toBe(true);
+    expect(spawnedCalls[0]?.args.join(" ")).toContain("create-chat");
+    expect(existsSync(path.join(tmpDir, "run-abort-create-chat.md"))).toBe(false);
+  });
+
+  it("terminates active child and cleans up .tmp/ when parser hits malformed JSON protocol error", async () => {
+    const vaultRoot = makeTempVault();
+    tempDirs.push(vaultRoot);
+    const tmpDir = getLectioTmpDir(vaultRoot);
+
+    const taskkillPids: number[] = [];
+    let childRef: MockChildProcess | undefined;
+    const backend = new CursorCliBackend(
       { vaultRoot, killGraceMs: 5 },
       {
         platform: "win32",
@@ -762,18 +850,69 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
           prefixArgs: ["D:\\index.js"],
           rootDir: "D:\\",
         }),
-        runTaskkill: async () => {},
-        spawn: (_cmd, args) => {
-          spawnedArgvs.push(args);
-          return new MockChildProcess(9002, true);
+        runTaskkill: async (pid) => {
+          taskkillPids.push(pid);
+        },
+        spawn: () => {
+          childRef = new MockChildProcess(9100, false);
+          queueMicrotask(() => {
+            childRef?.stdout.write("{malformed json\n");
+          });
+          return childRef;
         },
       },
     );
 
-    const h2 = await createChatBackend.start(createSampleRequest({ runId: "run-abort-create-chat" }));
-    await new Promise((r) => setTimeout(r, 10));
-    await h2.abort();
-    expect(spawnedArgvs).toEqual([["D:\\index.js", "create-chat"]]);
-    expect(existsSync(path.join(tmpDir, "run-abort-create-chat.md"))).toBe(false);
+    const handle = await backend.start(
+      createSampleRequest({ runId: "run-protocol-err", sessionId: "chat-proto" }),
+    );
+    const events: TutorStreamEvent[] = [];
+    for await (const ev of handle.events) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      { type: "error", code: "protocol", message: "Invalid JSON line from Cursor CLI stream" },
+    ]);
+    expect(childRef?.killCalls.length).toBe(1);
+    expect(taskkillPids).toEqual([9100]);
+    expect(existsSync(path.join(tmpDir, "run-protocol-err.md"))).toBe(false);
+  });
+
+  it("rejects Windows shell metacharacters on fallback path before spawning child", async () => {
+    const vaultRoot = makeTempVault();
+    tempDirs.push(vaultRoot);
+    const tmpDir = getLectioTmpDir(vaultRoot);
+
+    const spawnSpy = vi.fn();
+    const backend = new CursorCliBackend(
+      { vaultRoot, allowAddDir: true },
+      {
+        platform: "win32",
+        resolveLaunch: () => ({
+          kind: "fallback",
+          command: "agent.cmd",
+          prefixArgs: [],
+        }),
+        spawn: spawnSpy,
+      },
+    );
+
+    const handle = await backend.start(
+      createSampleRequest({
+        runId: "run-unsafe-fallback",
+        sessionId: "chat-safe",
+        extraDirs: ["D:\\external&calc"],
+      }),
+    );
+    const events: TutorStreamEvent[] = [];
+    for await (const ev of handle.events) {
+      events.push(ev);
+    }
+
+    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe("error");
+    expect(existsSync(path.join(tmpDir, "run-unsafe-fallback.md"))).toBe(false);
   });
 });

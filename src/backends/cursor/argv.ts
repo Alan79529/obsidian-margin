@@ -11,6 +11,8 @@ export interface BuildCursorArgvOptions {
   extraArgs?: readonly string[];
 }
 
+const SAFE_IDENTIFIER_TOKEN_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
 function hasIllegalControlChars(value: string): boolean {
   return value.includes("\0") || value.includes("\n") || value.includes("\r");
 }
@@ -52,6 +54,9 @@ export function assertSafeCursorToken(value: string, label: string): void {
   }
   if (value.startsWith("-")) {
     throw new Error(`${label} must not start with "-"`);
+  }
+  if ((label === "modelId" || label === "chatId") && !SAFE_IDENTIFIER_TOKEN_REGEX.test(value)) {
+    throw new Error(`${label} contains disallowed characters`);
   }
 }
 
@@ -114,11 +119,11 @@ export function sanitizeExtraArgs(extraArgs?: readonly string[]): string[] {
  * Build the short single-line prompt that points the CLI at the temp context file.
  */
 export function buildCursorPrompt(tmpContextPath: string): string {
-  if (hasIllegalControlChars(tmpContextPath)) {
-    throw new Error("tmpContextPath contains illegal control characters");
+  if (hasIllegalControlChars(tmpContextPath) || tmpContextPath.includes('"')) {
+    throw new Error("tmpContextPath contains illegal characters");
   }
 
-  const prompt = `Read the context file at "${tmpContextPath}" and follow the learning mode instructions inside.`;
+  const prompt = `Read the context file at ${tmpContextPath} and follow the learning mode instructions inside.`;
   if (hasIllegalControlChars(prompt)) {
     throw new Error("Cursor CLI prompt must be a single line");
   }

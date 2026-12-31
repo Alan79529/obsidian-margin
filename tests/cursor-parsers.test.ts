@@ -8,6 +8,7 @@ import type { TutorStreamEvent } from "../src/core/types";
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
 const fixturePath = path.join(testsDir, "fixtures", "cursor-stream-json.ndjson");
+const modelsFixturePath = path.join(testsDir, "fixtures", "cursor-models.txt");
 
 function readFixture(): string {
   return readFileSync(fixturePath, "utf8");
@@ -67,7 +68,6 @@ describe("CursorNdjsonParser Replay Fixture contract", () => {
   });
 
   it("handles multi-turn assistant messages (e.g. read-only tool turn) and non-partial assistant events", () => {
-    const parser = new CursorNdjsonParser();
     const lines = [
       JSON.stringify({
         type: "assistant",
@@ -97,7 +97,7 @@ describe("CursorNdjsonParser Replay Fixture contract", () => {
       { type: "text-delta", text: "Final answer." },
       { type: "done", sessionId: "chat-2" },
     ]);
-    expect(parser.getState()).toBe("active");
+    expect(trackingParser.getState()).toBe("done");
   });
 
   it("falls back to result.result text when no assistant deltas were emitted", () => {
@@ -183,6 +183,24 @@ describe("CursorNdjsonParser Replay Fixture contract", () => {
 });
 
 describe("parseCursorModels", () => {
+  it("parses the captured cursor-models.txt Replay Fixture with trailing zero-width chars stripped", () => {
+    const fixtureModels = readFileSync(modelsFixturePath, "utf8");
+    const parsed = parseCursorModels(fixtureModels);
+    expect(parsed.map((m) => m.id)).toEqual([
+      "auto",
+      "composer-2.5",
+      "grok-4.7-low",
+      "grok-4.7-low-fast",
+      "grok-4.7-medium",
+      "grok-4.7-medium-fast",
+      "grok-4.7-high",
+      "grok-4.7-high-fast",
+      "grok-4.7-xhigh",
+      "grok-4.7-xhigh-fast",
+    ]);
+    expect(parsed.find((m) => m.id === "grok-4.7-high-fast")?.label).toBe("Grok 4.7 High Fast");
+  });
+
   it("strips ANSI escapes and zero-width chars including empirically observed grok-4.7-*-fast rows", () => {
     const raw = [
       "\uFEFF\x1B[1mAvailable models\x1B[0m",
