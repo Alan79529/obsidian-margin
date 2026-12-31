@@ -1,0 +1,23 @@
+: keep-alive
+: ping
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"这段笔记"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"在讲 **页边伴读**。"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"\n\n```ts\n"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"if (!guard) return;\n"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"```\n"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"守卫会提前返回。"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-lectio-chat-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-chat","system_fingerprint":"fp_lectio_test","choices":[],"usage":{"prompt_tokens":42,"completion_tokens":28,"total_tokens":70}}
+
+data: [DONE]
+

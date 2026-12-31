@@ -1,0 +1,18 @@
+: keep-alive
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":null},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"先看守卫条件"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"：`if (!guard) return;`"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":null,"reasoning_content":" 若删掉它，后续会空指针。"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"删掉守卫后，","reasoning_content":null},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"空的 `guard` 会被继续解引用。","reasoning_content":null},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-lectio-reasoner-001","object":"chat.completion.chunk","created":1735689600,"model":"deepseek-reasoner","system_fingerprint":"fp_lectio_test","choices":[{"index":0,"delta":{"content":"","reasoning_content":null},"logprobs":null,"finish_reason":"stop"}]}
+
+data: [DONE]
+
