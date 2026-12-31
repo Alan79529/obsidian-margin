@@ -356,13 +356,14 @@ describe("Cursor CLI argv and proxy env hygiene", () => {
       tmpContextPath: "D:\\vault\\.obsidian\\plugins\\lectio\\.tmp\\run-1.md",
     });
 
-    expect(argv.slice(0, 6)).toEqual([
+    expect(argv.slice(0, 7)).toEqual([
       "--mode",
       "ask",
       "--print",
       "--output-format",
       "stream-json",
       "--stream-partial-output",
+      "--trust",
     ]);
     expect(argv).toContain("--model");
     expect(argv).toContain("grok-4.7-high-fast");
@@ -567,6 +568,10 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
     expect(modeIdx).toBeGreaterThanOrEqual(0);
     expect(printArgs[modeIdx + 1]).toBe("ask");
     expect(printArgs).toContain("--print");
+    expect(printArgs).toContain("--trust");
+    expect(printArgs).not.toContain("--force");
+    expect(printArgs).not.toContain("-f");
+    expect(printArgs).not.toContain("--yolo");
     expect(printArgs).toContain("--resume");
     expect(printArgs).toContain("chat-created-001");
     expect(printArgs.join(" ")).not.toContain(req1.noteBody);
@@ -765,13 +770,14 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
     expect(existsSync(path.join(tmpDir, "run-err.md"))).toBe(false);
   });
 
-  it("escalates to taskkill on direct-path abort when child ignores kill, and aborts cleanly during create-chat", async () => {
+  it("runs taskkill before child.kill on Windows direct-path abort, and aborts cleanly during create-chat", async () => {
     const vaultRoot = makeTempVault();
     tempDirs.push(vaultRoot);
     const tmpDir = getLectioTmpDir(vaultRoot);
 
-    // 1. Direct path where child ignores kill() -> escalates to taskkill after killGraceMs
+    // 1. Direct path: taskkill the live PID tree first so worker-server descendants die atomically
     const taskkillPids: number[] = [];
+    const killOrder: string[] = [];
     let directChild: MockChildProcess | undefined;
     const directBackend = new CursorCliBackend(
       { vaultRoot, killGraceMs: 5 },
@@ -784,10 +790,16 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
           rootDir: "D:\\",
         }),
         runTaskkill: async (pid) => {
+          killOrder.push("taskkill");
           taskkillPids.push(pid);
         },
         spawn: () => {
           directChild = new MockChildProcess(9001, false);
+          const originalKill = directChild.kill.bind(directChild);
+          directChild.kill = (signal?: NodeJS.Signals | number) => {
+            killOrder.push("kill");
+            return originalKill(signal);
+          };
           return directChild;
         },
       },
@@ -798,8 +810,9 @@ describe("CursorCliBackend lifecycle with mocked child_process", () => {
     );
     await new Promise((r) => setTimeout(r, 10));
     await h1.abort();
-    expect(directChild?.killCalls.length).toBe(1);
     expect(taskkillPids).toEqual([9001]);
+    expect(directChild?.killCalls.length).toBe(1);
+    expect(killOrder).toEqual(["taskkill", "kill"]);
     expect(existsSync(path.join(tmpDir, "run-direct-abort.md"))).toBe(false);
 
     // 2. Abort while create-chat is still running on Windows fallback -> awaits taskkill BEFORE abort() resolves, never spawns --print, cleans up .tmp/

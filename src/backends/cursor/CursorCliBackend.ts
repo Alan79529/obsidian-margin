@@ -27,7 +27,6 @@ import {
 
 const MAX_STDERR_CHARS = 16 * 1024;
 const MAX_SHORT_STDOUT_CHARS = 256 * 1024;
-const DEFAULT_KILL_GRACE_MS = 250;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const SAFE_CHAT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 // Reject cmd.exe command separators, redirection, grouping, quotes, and variable expansion tokens
@@ -363,7 +362,7 @@ export class CursorCliBackend implements TutorBackend {
 
   private async killProcess(
     child: CursorCliSpawnLike,
-    launch: CursorLaunchResolution,
+    _launch: CursorLaunchResolution,
     exited: () => boolean,
   ): Promise<void> {
     if (exited()) {
@@ -371,7 +370,7 @@ export class CursorCliBackend implements TutorBackend {
     }
 
     const pid = child.pid;
-    if (this.platform === "win32" && launch.kind === "fallback" && typeof pid === "number") {
+    if (this.platform === "win32" && typeof pid === "number") {
       await this.runTaskkill(pid);
       try {
         child.kill();
@@ -382,24 +381,9 @@ export class CursorCliBackend implements TutorBackend {
     }
 
     try {
-      child.kill(this.platform === "win32" ? undefined : "SIGTERM");
+      child.kill("SIGTERM");
     } catch {
       // Ignore already-dead child error.
-    }
-
-    if (this.platform === "win32" && typeof pid === "number" && !exited()) {
-      const graceMs = this.config.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
-      if (graceMs > 0) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, graceMs);
-          if (typeof timer === "object" && "unref" in timer) {
-            timer.unref();
-          }
-        });
-      }
-      if (!exited()) {
-        await this.runTaskkill(pid);
-      }
     }
   }
 

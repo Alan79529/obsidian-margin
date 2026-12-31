@@ -8,6 +8,7 @@ import type { TutorStreamEvent } from "../src/core/types";
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
 const fixturePath = path.join(testsDir, "fixtures", "cursor-stream-json.ndjson");
+const toolTurnFixturePath = path.join(testsDir, "fixtures", "cursor-stream-tool-turn.ndjson");
 const modelsFixturePath = path.join(testsDir, "fixtures", "cursor-models.txt");
 
 function readFixture(): string {
@@ -65,6 +66,39 @@ describe("CursorNdjsonParser Replay Fixture contract", () => {
 
     const afterFlush = parser.flush();
     expect([...beforeFlush, ...afterFlush]).toEqual(expectedEvents);
+  });
+
+  it("replays a tool-turn fixture without duplicating the pre-tool-call assembled assistant event", () => {
+    const raw = readFileSync(toolTurnFixturePath, "utf8");
+    const expectedToolTurnEvents: TutorStreamEvent[] = [
+      { type: "status", message: "Connected (Auto)" },
+      { type: "reasoning-delta", text: "I should" },
+      { type: "reasoning-delta", text: " read the note first." },
+      { type: "text-delta", text: "Checking " },
+      { type: "text-delta", text: "the note." },
+      { type: "text-delta", text: "Done " },
+      { type: "text-delta", text: "summarizing." },
+      { type: "done", sessionId: "00000000-0000-4000-8000-000000000010" },
+    ];
+
+    const parser = new CursorNdjsonParser();
+    const events = [...parser.feed(raw), ...parser.flush()];
+    const joinedText = events
+      .filter((event): event is Extract<TutorStreamEvent, { type: "text-delta" }> => event.type === "text-delta")
+      .map((event) => event.text)
+      .join("");
+
+    expect(events).toEqual(expectedToolTurnEvents);
+    expect(joinedText.split("Checking the note.").length - 1).toBe(1);
+    expect(joinedText.split("Done summarizing.").length - 1).toBe(1);
+    expect(parser.getState()).toBe("done");
+    expect(parser.getSessionId()).toBe("00000000-0000-4000-8000-000000000010");
+
+    for (const chunkSize of [1, 7, 19, 64, 256]) {
+      const replayed = replayInChunks(raw, chunkSize);
+      expect(replayed.events).toEqual(expectedToolTurnEvents);
+      expect(replayed.parser.getState()).toBe("done");
+    }
   });
 
   it("handles multi-turn assistant messages (e.g. read-only tool turn) and non-partial assistant events", () => {
