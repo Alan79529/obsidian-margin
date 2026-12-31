@@ -1,12 +1,17 @@
-import { Component, ItemView, MarkdownRenderer, setIcon, WorkspaceLeaf } from "obsidian";
+import { Component, ItemView, MarkdownRenderer, Notice, setIcon, WorkspaceLeaf } from "obsidian";
 import { LEARNING_MODES, getLearningMode } from "../core/modes";
-import type { BackendRegistry, LearningModeId, TutorBackend } from "../core/types";
+import type { BackendRegistry, DistilledCard, LearningModeId, TutorBackend } from "../core/types";
+import {
+  type WrittenCardResult,
+  buildDistillationPrompt,
+  parseDistilledCards,
+} from "../storage/cards";
+import { type SessionStore, normalizeNotePath } from "../storage/sessions";
 import type { LectioSettings } from "../storage/settings";
 import {
   type AssistantTurnState,
   type ContextChipSnapshot,
   type ContextChipStore,
-  ConversationStore,
   type FriendlyError,
   ModelDiscoveryController,
   type ModelDiscoveryState,
@@ -33,11 +38,15 @@ const MODE_QUICK_PROMPTS: Record<LearningModeId, string> = {
 export interface LectioViewHost {
   readonly registry: BackendRegistry;
   readonly contextStore: ContextChipStore;
+  readonly sessionStore: SessionStore;
   getSettings(): LectioSettings;
   getConfiguredSecrets(): string[];
   getExtraDirs(backend: TutorBackend): string[];
   readNoteBody(notePath: string): Promise<string>;
   rememberModel(backendId: string, modelId: string): Promise<void>;
+  persistSessions(): Promise<void>;
+  writeDistilledCards(cards: readonly DistilledCard[]): Promise<WrittenCardResult[]>;
+  openVaultFile?(vaultPath: string): Promise<void>;
 }
 
 interface UserTranscriptEntry {
@@ -49,6 +58,8 @@ interface UserTranscriptEntry {
 interface AssistantTranscriptEntry {
   kind: "assistant";
   sourcePath: string;
+  mode: LearningModeId;
+  userPrompt: string;
   state: AssistantTurnState;
   rootEl: HTMLElement;
   reasoningEl: HTMLDetailsElement;
@@ -61,8 +72,17 @@ interface AssistantTranscriptEntry {
   footerEl: HTMLElement;
   copyBtnEl: HTMLButtonElement;
   actionsSlotEl: HTMLElement;
+  distillBtnEl: HTMLButtonElement;
+  distillContainerEl: HTMLElement;
   renderComponent: Component | null;
   renderer: ThrottledRenderer;
+}
+
+interface EditableCardDraft {
+  card: DistilledCard;
+  selected: boolean;
+  title: string;
+  body: string;
 }
 
 type TranscriptEntry = UserTranscriptEntry | AssistantTranscriptEntry;
@@ -98,16 +118,19 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
  */
 export class LectioView extends ItemView {
   private readonly host: LectioViewHost;
-  private readonly conversationStore = new ConversationStore();
   private readonly modelDiscovery = new ModelDiscoveryController();
   private readonly runController = new RunLifecycleController();
+  private readonly distillController = new RunLifecycleController();
   private readonly copyTimers = new Set<number>();
 
   private activeBackendId = "";
   private activeMode: LearningModeId = "plain";
+  private transcriptNotePath = "";
   private entries: TranscriptEntry[] = [];
   private activeAssistantEntry: AssistantTranscriptEntry | null = null;
+  private activeDistillEntry: AssistantTranscriptEntry | null = null;
   private isPreparingRun = false;
+  private isPreparingDistill = false;
   private runCounter = 0;
   private activeError: FriendlyError | null = null;
   private isClosed = false;
@@ -155,14 +178,23 @@ export class LectioView extends ItemView {
     const defaultBackend = this.safeGetDefaultBackend();
     this.activeBackendId = defaultBackend?.id ?? "";
     this.renderBackendOptions();
-    this.renderContextChips(this.host.contextStore.getSnapshot());
+    const initialSnapshot = this.host.contextStore.getSnapshot();
+    this.renderContextChips(initialSnapshot);
     this.renderModeSelection();
     this.renderErrorBanner();
-    this.renderEmptyStateIfNeeded();
+    this.restoreTranscriptForNote(initialSnapshot.notePath);
     this.syncComposerControls();
 
     this.unsubscribeContext = this.host.contextStore.subscribe((snapshot) => {
       this.renderContextChips(snapshot);
+      const nextNorm = normalizeNotePath(snapshot.notePath ?? "");
+      if (
+        nextNorm !== this.transcriptNotePath &&
+        !this.isBusyStreaming() &&
+        !this.isDistilling()
+      ) {
+        this.restoreTranscriptForNote(snapshot.notePath);
+      }
     });
 
     await this.loadModelsForActiveBackend();
@@ -176,6 +208,7 @@ export class LectioView extends ItemView {
     this.modelDiscovery.dispose();
     await this.abortActiveRun();
     await this.runController.dispose();
+    await this.distillController.dispose();
     this.disposeTranscriptEntries();
   }
 
@@ -195,23 +228,65 @@ export class LectioView extends ItemView {
     this.renderContextChips(this.host.contextStore.getSnapshot());
 
     const backendChanged = previousBackendId !== this.activeBackendId;
-    if ((options?.refreshModels === true || backendChanged) && !this.isBusyStreaming()) {
+    if (
+      (options?.refreshModels === true || backendChanged) &&
+      !this.isBusyStreaming() &&
+      !this.isDistilling()
+    ) {
       await this.loadModelsForActiveBackend();
     }
   }
 
   /**
-   * Migrate per-note in-memory session & history keys when a vault note is renamed.
+   * Update active transcript path references when a vault note or folder is renamed.
    */
   handleNoteRename(oldPath: string, newPath: string): void {
-    this.conversationStore.handleNoteRename(oldPath, newPath);
+    const oldNorm = normalizeNotePath(oldPath);
+    const newNorm = normalizeNotePath(newPath);
+    if (oldNorm.length === 0 || newNorm.length === 0 || oldNorm === newNorm) {
+      return;
+    }
+
+    const rewritePath = (current: string): string => {
+      const norm = normalizeNotePath(current);
+      if (norm === oldNorm) {
+        return newNorm;
+      }
+      if (norm.startsWith(`${oldNorm}/`)) {
+        return `${newNorm}/${norm.slice(oldNorm.length + 1)}`;
+      }
+      return current;
+    };
+
+    if (this.transcriptNotePath.length > 0) {
+      this.transcriptNotePath = rewritePath(this.transcriptNotePath);
+    }
+    for (const entry of this.entries) {
+      if (entry.kind === "assistant" && entry.sourcePath.length > 0) {
+        entry.sourcePath = rewritePath(entry.sourcePath);
+      }
+    }
   }
 
   /**
-   * Drop per-note in-memory session & history keys when a vault note is deleted.
+   * Clear visible transcript if the currently displayed note (or its folder) is deleted while idle.
    */
   handleNoteDelete(deletedPath: string): void {
-    this.conversationStore.handleNoteDelete(deletedPath);
+    const delNorm = normalizeNotePath(deletedPath);
+    if (delNorm.length === 0) {
+      return;
+    }
+    const matchesTranscript =
+      this.transcriptNotePath === delNorm ||
+      this.transcriptNotePath.startsWith(`${delNorm}/`);
+    if (matchesTranscript && !this.isBusyStreaming() && !this.isDistilling()) {
+      this.disposeTranscriptEntries();
+      this.entries = [];
+      this.transcriptNotePath = "";
+      this.transcriptEl?.empty();
+      this.renderEmptyStateIfNeeded();
+      this.syncComposerControls();
+    }
   }
 
   /**
@@ -220,7 +295,7 @@ export class LectioView extends ItemView {
   async triggerMode(modeId: LearningModeId): Promise<void> {
     this.activeMode = modeId;
     this.renderModeSelection();
-    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
+    if (this.isBusyStreaming() || this.isDistilling() || this.modelDiscovery.getState().isLoading) {
       return;
     }
     const snapshot = this.host.contextStore.getSnapshot();
@@ -234,7 +309,7 @@ export class LectioView extends ItemView {
   }
 
   /**
-   * Abort any in-flight tutor run cleanly.
+   * Abort any in-flight tutor or distillation run cleanly.
    */
   async abortActiveRun(): Promise<void> {
     const entry = this.activeAssistantEntry;
@@ -246,6 +321,23 @@ export class LectioView extends ItemView {
       if (this.activeAssistantEntry === entry) {
         this.activeAssistantEntry = null;
       }
+    }
+    await this.abortDistillation();
+    if (!this.isClosed) {
+      this.syncComposerControls();
+    }
+  }
+
+  private async abortDistillation(): Promise<void> {
+    const distillEntry = this.activeDistillEntry;
+    this.isPreparingDistill = false;
+    await this.distillController.abortActiveRun();
+    if (this.activeDistillEntry === distillEntry) {
+      this.activeDistillEntry = null;
+    }
+    if (distillEntry && !this.isClosed && distillEntry.distillContainerEl.isConnected) {
+      distillEntry.distillContainerEl.empty();
+      distillEntry.distillContainerEl.style.display = "none";
     }
     if (!this.isClosed) {
       this.syncComposerControls();
@@ -286,7 +378,7 @@ export class LectioView extends ItemView {
       attr: { "aria-label": "Backend" },
     });
     this.backendSelectEl.addEventListener("change", () => {
-      if (this.isBusyStreaming()) {
+      if (this.isBusyStreaming() || this.isDistilling()) {
         this.backendSelectEl.value = this.activeBackendId;
         return;
       }
@@ -316,7 +408,7 @@ export class LectioView extends ItemView {
     });
     setIcon(this.refreshModelsBtnEl, "refresh-cw");
     this.refreshModelsBtnEl.addEventListener("click", () => {
-      if (this.isBusyStreaming()) {
+      if (this.isBusyStreaming() || this.isDistilling()) {
         return;
       }
       void this.loadModelsForActiveBackend();
@@ -423,6 +515,10 @@ export class LectioView extends ItemView {
 
   private isBusyStreaming(): boolean {
     return this.isPreparingRun || this.runController.isStreaming();
+  }
+
+  private isDistilling(): boolean {
+    return this.isPreparingDistill || this.distillController.isStreaming();
   }
 
   private renderBackendOptions(): void {
@@ -589,7 +685,7 @@ export class LectioView extends ItemView {
     this.activeMode = modeId;
     this.renderModeSelection();
 
-    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
+    if (this.isBusyStreaming() || this.isDistilling() || this.modelDiscovery.getState().isLoading) {
       return;
     }
 
@@ -622,7 +718,7 @@ export class LectioView extends ItemView {
     emptyEl?.remove();
   }
 
-  private appendUserMessage(mode: LearningModeId, prompt: string): void {
+  private appendUserMessage(mode: LearningModeId, prompt: string, scroll = true): void {
     this.clearEmptyState();
     const entry: UserTranscriptEntry = { kind: "user", mode, prompt };
     this.entries.push(entry);
@@ -631,10 +727,18 @@ export class LectioView extends ItemView {
     const meta = card.createDiv({ cls: "lectio-msg-user-meta" });
     meta.createSpan({ cls: "lectio-msg-mode-tag", text: getLearningMode(mode).label });
     card.createEl("p", { cls: "lectio-msg-user-text", text: prompt });
-    this.scrollTranscriptToBottom(true);
+    if (scroll) {
+      this.scrollTranscriptToBottom(true);
+    }
   }
 
-  private createAssistantMessage(runId: string, sourcePath: string): AssistantTranscriptEntry {
+  private createAssistantMessage(
+    runId: string,
+    sourcePath: string,
+    mode: LearningModeId,
+    userPrompt: string,
+    scroll = true,
+  ): AssistantTranscriptEntry {
     this.clearEmptyState();
     const rootEl = this.transcriptEl.createDiv({ cls: "lectio-msg lectio-msg-assistant" });
 
@@ -674,9 +778,22 @@ export class LectioView extends ItemView {
       attr: { "data-slot": "assistant-actions" },
     });
 
+    const distillBtnEl = actionsSlotEl.createEl("button", {
+      cls: "lectio-subtle-btn lectio-distill-btn",
+      attr: { type: "button", "aria-label": "沉淀卡片", title: "将本次讨论提炼为 1–3 张原子卡片" },
+    });
+    const distillIcon = distillBtnEl.createSpan();
+    setIcon(distillIcon, "layers");
+    distillBtnEl.createSpan({ text: "沉淀卡片" });
+
+    const distillContainerEl = rootEl.createDiv({ cls: "lectio-distill-container" });
+    distillContainerEl.style.display = "none";
+
     const entry: AssistantTranscriptEntry = {
       kind: "assistant",
       sourcePath,
+      mode,
+      userPrompt,
       state: createAssistantTurnState(runId),
       rootEl,
       reasoningEl,
@@ -689,6 +806,8 @@ export class LectioView extends ItemView {
       footerEl,
       copyBtnEl,
       actionsSlotEl,
+      distillBtnEl,
+      distillContainerEl,
       renderComponent: null,
       renderer: new ThrottledRenderer({
         intervalMs: RENDER_THROTTLE_MS,
@@ -714,9 +833,65 @@ export class LectioView extends ItemView {
       });
     });
 
+    distillBtnEl.addEventListener("click", () => {
+      void this.distillCardsForEntry(entry);
+    });
+
     this.entries.push(entry);
-    this.scrollTranscriptToBottom(true);
+    if (scroll) {
+      this.scrollTranscriptToBottom(true);
+    }
     return entry;
+  }
+
+  private restoreTranscriptForNote(notePath: string | null): void {
+    if (!this.transcriptEl) {
+      return;
+    }
+    const normPath = normalizeNotePath(notePath ?? "");
+    this.disposeTranscriptEntries();
+    this.entries = [];
+    this.transcriptNotePath = normPath;
+    this.transcriptEl.empty();
+
+    if (normPath.length === 0) {
+      this.renderEmptyStateIfNeeded();
+      this.syncComposerControls();
+      return;
+    }
+
+    const turns = this.host.sessionStore.getTurns(normPath);
+    if (turns.length === 0) {
+      this.renderEmptyStateIfNeeded();
+      this.syncComposerControls();
+      return;
+    }
+
+    turns.forEach((turn, index) => {
+      this.appendUserMessage(turn.mode, turn.userPrompt, false);
+      const entry = this.createAssistantMessage(
+        `restored-${index}-${turn.createdAt}`,
+        normPath,
+        turn.mode,
+        turn.userPrompt,
+        false,
+      );
+      entry.state = {
+        runId: entry.state.runId,
+        status: "done",
+        text: turn.assistantText,
+        reasoning: turn.reasoning ?? "",
+        reasoningOpen: false,
+        reasoningUserToggled: false,
+        statusMessage: null,
+        error: null,
+      };
+      this.syncAssistantTurnDom(entry);
+      void this.renderAssistantMarkdown(entry, turn.assistantText);
+    });
+
+    this.scrollTranscriptToBottom(true);
+    this.syncComposerControls();
   }
 
   private async renderAssistantMarkdown(
@@ -852,7 +1027,7 @@ export class LectioView extends ItemView {
   // ── Submission & Streaming Loop ──────────────────────────────────────────────
 
   private async handleSendClick(): Promise<void> {
-    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
+    if (this.isBusyStreaming() || this.isDistilling() || this.modelDiscovery.getState().isLoading) {
       return;
     }
     const prompt = this.composerInputEl.value.trim();
@@ -865,7 +1040,7 @@ export class LectioView extends ItemView {
   }
 
   private async submitPrompt(prompt: string): Promise<void> {
-    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
+    if (this.isBusyStreaming() || this.isDistilling() || this.modelDiscovery.getState().isLoading) {
       return;
     }
 
@@ -884,22 +1059,27 @@ export class LectioView extends ItemView {
 
     const snapshot = this.host.contextStore.getSnapshot();
     const notePath = snapshot.notePath ?? "";
+    const normNotePath = normalizeNotePath(notePath);
+    if (normNotePath !== this.transcriptNotePath) {
+      this.restoreTranscriptForNote(snapshot.notePath);
+    }
+
     const token = ++this.runCounter;
     const runId = `lectio-${Date.now()}-${token}`;
     const mode = this.activeMode;
 
-    const existingSessionId = backend.capabilities.sessionResume
-      ? this.conversationStore.getSessionId(backend.id, notePath)
-      : undefined;
-    const requestHistory = this.conversationStore.buildRequestHistory(
-      backend.id,
-      notePath,
-      Boolean(existingSessionId),
-    );
+    const existingSessionId =
+      backend.capabilities.sessionResume && normNotePath.length > 0
+        ? this.host.sessionStore.getChatId(normNotePath, backend.id)
+        : undefined;
+    const requestHistory =
+      normNotePath.length > 0
+        ? this.host.sessionStore.buildRequestHistory(normNotePath, Boolean(existingSessionId))
+        : undefined;
     const extraDirs = backend.capabilities.addDir ? this.host.getExtraDirs(backend) : undefined;
 
     this.appendUserMessage(mode, prompt);
-    const assistantEntry = this.createAssistantMessage(runId, notePath);
+    const assistantEntry = this.createAssistantMessage(runId, normNotePath, mode, prompt);
     this.activeAssistantEntry = assistantEntry;
     this.isPreparingRun = true;
     this.syncComposerControls();
@@ -950,11 +1130,22 @@ export class LectioView extends ItemView {
           },
           onDone: async (doneState) => {
             await assistantEntry.renderer.flush();
-            if (doneState.sessionId && notePath.length > 0) {
-              this.conversationStore.setSessionId(backend.id, notePath, doneState.sessionId);
+            let shouldPersist = false;
+            if (doneState.sessionId && normNotePath.length > 0) {
+              this.host.sessionStore.setChatId(normNotePath, backend.id, doneState.sessionId);
+              shouldPersist = true;
             }
-            if (doneState.text.length > 0) {
-              this.conversationStore.appendTurn(backend.id, notePath, prompt, doneState.text);
+            if (doneState.text.length > 0 && normNotePath.length > 0) {
+              this.host.sessionStore.appendTurn(normNotePath, {
+                mode,
+                userPrompt: prompt,
+                assistantText: doneState.text,
+                reasoning: doneState.reasoning || undefined,
+              });
+              shouldPersist = true;
+            }
+            if (shouldPersist) {
+              void this.host.persistSessions();
             }
           },
           onError: async (errorState) => {
@@ -974,6 +1165,400 @@ export class LectioView extends ItemView {
         this.syncAssistantTurnDom(assistantEntry);
         this.syncComposerControls();
       }
+    }
+  }
+
+  // ── Inline Card Distillation ─────────────────────────────────────────────────
+
+  private async distillCardsForEntry(entry: AssistantTranscriptEntry): Promise<void> {
+    if (
+      this.isBusyStreaming() ||
+      this.isDistilling() ||
+      this.modelDiscovery.getState().isLoading ||
+      entry.state.text.trim().length === 0
+    ) {
+      return;
+    }
+
+    const backend = this.getActiveBackend();
+    if (!backend) {
+      this.setError(formatFriendlyError("unknown", "No tutor backend is registered."));
+      return;
+    }
+
+    const modelState = this.modelDiscovery.getState();
+    if (modelState.backendId !== backend.id || modelState.isLoading) {
+      return;
+    }
+
+    const sourcePath = entry.sourcePath || this.host.contextStore.getSnapshot().notePath || "Untitled.md";
+    const normSourcePath = normalizeNotePath(sourcePath);
+    const storedTurns =
+      normSourcePath.length > 0 ? this.host.sessionStore.getTurns(normSourcePath) : [];
+    const focusTurn = { userPrompt: entry.userPrompt, assistantText: entry.state.text };
+    const turnsForPrompt =
+      storedTurns.length > 0
+        ? storedTurns.map((turn) => ({
+            userPrompt: turn.userPrompt,
+            assistantText: turn.assistantText,
+          }))
+        : [focusTurn];
+
+    const distillPrompt = buildDistillationPrompt({
+      notePath: sourcePath,
+      mode: entry.mode,
+      turns: turnsForPrompt,
+      focusTurn,
+    });
+
+    const token = ++this.runCounter;
+    const runId = `lectio-distill-${Date.now()}-${token}`;
+    const extraDirs = backend.capabilities.addDir ? this.host.getExtraDirs(backend) : undefined;
+
+    this.activeDistillEntry = entry;
+    this.isPreparingDistill = true;
+    this.renderDistillLoading(entry);
+    this.syncComposerControls();
+
+    let noteBody = "";
+    const snapshot = this.host.contextStore.getSnapshot();
+    if (snapshot.includeNote && normSourcePath.length > 0) {
+      try {
+        noteBody = await this.host.readNoteBody(normSourcePath);
+      } catch {
+        noteBody = "";
+      }
+    }
+
+    if (
+      this.isClosed ||
+      !this.isPreparingDistill ||
+      this.activeDistillEntry !== entry ||
+      !entry.distillContainerEl.isConnected
+    ) {
+      return;
+    }
+    this.isPreparingDistill = false;
+
+    const secrets = this.host.getConfiguredSecrets();
+    let finalState: AssistantTurnState | null = null;
+    try {
+      finalState = await this.distillController.startRun({
+        runId,
+        backend,
+        extraSecrets: secrets,
+        request: {
+          runId,
+          notePath: sourcePath,
+          noteBody,
+          mode: entry.mode,
+          userPrompt: distillPrompt,
+          modelId: modelState.activeModelId,
+          // Keep distillation isolated from the note's main chat session/history.
+          sessionId: undefined,
+          history: undefined,
+          extraDirs,
+        },
+        callbacks: {
+          onStateChange: () => {
+            // Loading state stays calm until full JSON/Markdown cards arrive.
+          },
+        },
+      });
+    } finally {
+      if (this.activeDistillEntry === entry) {
+        this.activeDistillEntry = null;
+      }
+      if (!this.isClosed) {
+        this.syncComposerControls();
+      }
+    }
+
+    if (this.isClosed || !entry.distillContainerEl.isConnected || !finalState) {
+      return;
+    }
+
+    if (finalState.status === "cancelled") {
+      entry.distillContainerEl.empty();
+      entry.distillContainerEl.style.display = "none";
+      return;
+    }
+
+    if (finalState.status === "error") {
+      const err = finalState.error ?? formatFriendlyError("unknown", "Card distillation failed.");
+      this.renderDistillMessage(entry, `${err.title}: ${err.message}`, true);
+      return;
+    }
+
+    const cards = parseDistilledCards(finalState.text, sourcePath, entry.mode);
+    if (cards.length === 0) {
+      this.renderDistillMessage(
+        entry,
+        "未能解析出有效卡片，请重试或补充对话后再沉淀。",
+        true,
+      );
+      return;
+    }
+
+    this.renderDistillPreview(entry, cards);
+    this.scrollTranscriptToBottom(false);
+  }
+
+  private renderDistillLoading(entry: AssistantTranscriptEntry): void {
+    const container = entry.distillContainerEl;
+    container.empty();
+    container.style.display = "";
+
+    const panel = container.createDiv({ cls: "lectio-distill-panel" });
+    const row = panel.createDiv({ cls: "lectio-distill-loading" });
+    const left = row.createDiv({ cls: "lectio-status-line" });
+    left.createSpan({ cls: "lectio-pulse-dot" });
+    left.createSpan({ text: "正在提炼 1–3 张原子卡片…" });
+
+    const cancelBtn = row.createEl("button", {
+      cls: "lectio-subtle-btn",
+      text: "取消",
+      attr: { type: "button", "aria-label": "取消提炼" },
+    });
+    cancelBtn.addEventListener("click", () => {
+      void this.abortDistillation();
+    });
+  }
+
+  private renderDistillMessage(
+    entry: AssistantTranscriptEntry,
+    message: string,
+    allowRetry: boolean,
+  ): void {
+    const container = entry.distillContainerEl;
+    container.empty();
+    container.style.display = "";
+
+    const panel = container.createDiv({ cls: "lectio-distill-panel" });
+    const row = panel.createDiv({ cls: "lectio-distill-message-row" });
+    row.createSpan({ cls: "lectio-distill-message", text: message });
+
+    const actions = row.createDiv({ cls: "lectio-distill-footer-actions" });
+    if (allowRetry) {
+      const retryBtn = actions.createEl("button", {
+        cls: "lectio-subtle-btn",
+        text: "重试",
+        attr: { type: "button" },
+      });
+      retryBtn.addEventListener("click", () => {
+        void this.distillCardsForEntry(entry);
+      });
+    }
+    const closeBtn = actions.createEl("button", {
+      cls: "lectio-subtle-btn",
+      text: "关闭",
+      attr: { type: "button" },
+    });
+    closeBtn.addEventListener("click", () => {
+      container.empty();
+      container.style.display = "none";
+    });
+  }
+
+  private renderDistillPreview(entry: AssistantTranscriptEntry, cards: DistilledCard[]): void {
+    const container = entry.distillContainerEl;
+    container.empty();
+    container.style.display = "";
+
+    const drafts: EditableCardDraft[] = cards.map((card) => ({
+      card,
+      selected: true,
+      title: card.title,
+      body: card.body,
+    }));
+
+    const cardsFolder = this.host.getSettings().cardsFolder || "cards";
+    const panel = container.createDiv({ cls: "lectio-distill-panel" });
+
+    const header = panel.createDiv({ cls: "lectio-distill-header" });
+    const headerTitle = header.createDiv({ cls: "lectio-distill-header-title" });
+    headerTitle.createSpan({ text: "沉淀卡片预览" });
+    const countBadge = headerTitle.createSpan({ cls: "lectio-distill-count" });
+
+    const closeBtn = header.createEl("button", {
+      cls: "lectio-icon-btn",
+      attr: { type: "button", "aria-label": "关闭预览", title: "关闭预览" },
+    });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => {
+      container.empty();
+      container.style.display = "none";
+    });
+
+    const listEl = panel.createDiv({ cls: "lectio-distill-list" });
+    const inlineErrorEl = panel.createDiv({ cls: "lectio-distill-inline-error" });
+    inlineErrorEl.style.display = "none";
+
+    const footer = panel.createDiv({ cls: "lectio-distill-footer" });
+    footer.createSpan({
+      cls: "lectio-distill-folder-hint",
+      text: `目录：${cardsFolder}/`,
+    });
+
+    const footerActions = footer.createDiv({ cls: "lectio-distill-footer-actions" });
+    const cancelBtn = footerActions.createEl("button", {
+      cls: "lectio-subtle-btn",
+      text: "取消",
+      attr: { type: "button" },
+    });
+    cancelBtn.addEventListener("click", () => {
+      container.empty();
+      container.style.display = "none";
+    });
+
+    const saveBtn = footerActions.createEl("button", {
+      cls: "lectio-btn-primary lectio-distill-save-btn",
+      text: `保存到 ${cardsFolder}/`,
+      attr: { type: "button" },
+    });
+
+    let isSaving = false;
+    const syncPreviewControls = (): void => {
+      const selectedValidCount = drafts.filter(
+        (draft) =>
+          draft.selected && draft.title.trim().length > 0 && draft.body.trim().length > 0,
+      ).length;
+      countBadge.textContent = `已选 ${selectedValidCount} / ${drafts.length}`;
+      saveBtn.disabled = isSaving || selectedValidCount === 0;
+      saveBtn.textContent = isSaving ? "保存中…" : `保存到 ${cardsFolder}/`;
+    };
+
+    drafts.forEach((draft, index) => {
+      const cardEl = listEl.createDiv({ cls: "lectio-distill-card" });
+      const cardHeader = cardEl.createDiv({ cls: "lectio-distill-card-header" });
+
+      const checkbox = cardHeader.createEl("input", {
+        cls: "lectio-distill-checkbox",
+        attr: {
+          type: "checkbox",
+          "aria-label": `选择卡片 ${index + 1}`,
+        },
+      });
+      checkbox.checked = draft.selected;
+      checkbox.addEventListener("change", () => {
+        draft.selected = checkbox.checked;
+        cardEl.toggleClass("is-unchecked", !draft.selected);
+        syncPreviewControls();
+      });
+
+      const titleInput = cardHeader.createEl("input", {
+        cls: "lectio-distill-title-input",
+        attr: {
+          type: "text",
+          placeholder: "卡片标题",
+          "aria-label": `卡片 ${index + 1} 标题`,
+        },
+      });
+      titleInput.value = draft.title;
+      titleInput.addEventListener("input", () => {
+        draft.title = titleInput.value;
+        syncPreviewControls();
+      });
+
+      const bodyInput = cardEl.createEl("textarea", {
+        cls: "lectio-distill-body-input",
+        attr: {
+          rows: "4",
+          placeholder: "卡片正文（3–5 行原子知识）",
+          "aria-label": `卡片 ${index + 1} 内容`,
+        },
+      });
+      bodyInput.value = draft.body;
+      bodyInput.addEventListener("input", () => {
+        draft.body = bodyInput.value;
+        syncPreviewControls();
+      });
+    });
+
+    syncPreviewControls();
+
+    saveBtn.addEventListener("click", () => {
+      if (isSaving) {
+        return;
+      }
+      const cardsToSave: DistilledCard[] = drafts
+        .filter(
+          (draft) =>
+            draft.selected && draft.title.trim().length > 0 && draft.body.trim().length > 0,
+        )
+        .map((draft) => ({
+          ...draft.card,
+          title: draft.title.trim(),
+          body: draft.body.trim(),
+          createdAt: Date.now(),
+        }));
+      if (cardsToSave.length === 0) {
+        return;
+      }
+
+      isSaving = true;
+      inlineErrorEl.style.display = "none";
+      syncPreviewControls();
+
+      void this.host
+        .writeDistilledCards(cardsToSave)
+        .then((written) => {
+          if (this.isClosed || !container.isConnected) {
+            return;
+          }
+          const targetFolder = this.host.getSettings().cardsFolder || "cards";
+          new Notice(`Lectio: 已保存 ${written.length} 张卡片到 ${targetFolder}/`);
+          this.renderDistillSaved(entry, written);
+        })
+        .catch((error) => {
+          isSaving = false;
+          if (this.isClosed || !container.isConnected) {
+            return;
+          }
+          const raw = error instanceof Error ? error.message : String(error);
+          const friendly = formatFriendlyError("unknown", raw, this.host.getConfiguredSecrets());
+          inlineErrorEl.textContent = `保存失败：${friendly.message}`;
+          inlineErrorEl.style.display = "";
+          syncPreviewControls();
+        });
+    });
+  }
+
+  private renderDistillSaved(
+    entry: AssistantTranscriptEntry,
+    written: WrittenCardResult[],
+  ): void {
+    const container = entry.distillContainerEl;
+    container.empty();
+    container.style.display = "";
+
+    const panel = container.createDiv({ cls: "lectio-distill-panel lectio-distill-saved" });
+    const header = panel.createDiv({ cls: "lectio-distill-header" });
+    const titleWrap = header.createDiv({ cls: "lectio-distill-header-title" });
+    const icon = titleWrap.createSpan({ cls: "lectio-accent" });
+    setIcon(icon, "check");
+    titleWrap.createSpan({ text: `已保存 ${written.length} 张卡片` });
+
+    const closeBtn = header.createEl("button", {
+      cls: "lectio-icon-btn",
+      attr: { type: "button", "aria-label": "关闭提示", title: "关闭" },
+    });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => {
+      container.empty();
+      container.style.display = "none";
+    });
+
+    const linksEl = panel.createDiv({ cls: "lectio-distill-saved-links" });
+    for (const item of written) {
+      const linkBtn = linksEl.createEl("button", {
+        cls: "lectio-distill-link",
+        text: item.path,
+        attr: { type: "button", title: `打开 ${item.path}` },
+      });
+      linkBtn.addEventListener("click", () => {
+        void this.host.openVaultFile?.(item.path);
+      });
     }
   }
 
@@ -1018,9 +1603,9 @@ export class LectioView extends ItemView {
     await this.abortActiveRun();
     this.disposeTranscriptEntries();
     this.entries = [];
-    const notePath = this.host.contextStore.getSnapshot().notePath ?? "";
-    if (this.activeBackendId) {
-      this.conversationStore.clear(this.activeBackendId, notePath);
+    const notePath = this.host.contextStore.getSnapshot().notePath ?? this.transcriptNotePath;
+    if (notePath.length > 0 && this.host.sessionStore.clearNote(notePath)) {
+      void this.host.persistSessions();
     }
     this.setError(null);
     this.transcriptEl.empty();
@@ -1045,18 +1630,26 @@ export class LectioView extends ItemView {
       return;
     }
     const streaming = this.isBusyStreaming();
+    const distilling = this.isDistilling();
     const loadingModels = this.modelDiscovery.getState().isLoading;
 
     this.sendBtnEl.style.display = streaming ? "none" : "";
     this.stopBtnEl.style.display = streaming ? "" : "none";
     this.sendBtnEl.disabled =
-      streaming || loadingModels || this.composerInputEl.value.trim().length === 0;
-    this.backendSelectEl.disabled = streaming;
-    this.modelSelectEl.disabled = streaming || loadingModels;
-    this.refreshModelsBtnEl.disabled = streaming || loadingModels;
+      streaming || distilling || loadingModels || this.composerInputEl.value.trim().length === 0;
+    this.backendSelectEl.disabled = streaming || distilling;
+    this.modelSelectEl.disabled = streaming || distilling || loadingModels;
+    this.refreshModelsBtnEl.disabled = streaming || distilling || loadingModels;
 
     for (const btn of this.modeButtons.values()) {
-      btn.disabled = streaming || loadingModels;
+      btn.disabled = streaming || distilling || loadingModels;
+    }
+
+    for (const entry of this.entries) {
+      if (entry.kind === "assistant") {
+        entry.distillBtnEl.disabled =
+          streaming || distilling || loadingModels || entry.state.text.trim().length === 0;
+      }
     }
   }
 

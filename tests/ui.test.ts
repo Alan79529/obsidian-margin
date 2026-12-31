@@ -635,7 +635,9 @@ describe("settings schema, masking, and disclosure", () => {
     expect(viewSrc).toContain("MarkdownRenderer.render(");
     expect(viewSrc).toContain("RunLifecycleController");
     expect(viewSrc).toContain("ModelDiscoveryController");
-    expect(viewSrc).toContain("ConversationStore");
+    expect(viewSrc).toContain("SessionStore");
+    expect(viewSrc).toContain("buildDistillationPrompt");
+    expect(viewSrc).toContain("parseDistilledCards");
     expect(viewSrc).toContain('data-slot": "assistant-actions"');
 
     const settingsTabSrc = readFileSync(
