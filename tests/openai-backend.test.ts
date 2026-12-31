@@ -364,6 +364,52 @@ describe("OpenAICompatibleBackend streaming, cancel, and timeout", () => {
     expect(events.some((event) => event.type === "text-delta" && event.text === "late")).toBe(false);
   });
 
+  it("drops a queued-but-unconsumed second token when abort() runs before the consumer reads it", async () => {
+    let reads = 0;
+    const firstEvent = 'data: {"choices":[{"delta":{"content":"first"}}]}\n\n';
+    const secondEvent = 'data: {"choices":[{"delta":{"content":"second"}}]}\n\n';
+    const chunks = [encodeUtf8(firstEvent), encodeUtf8(secondEvent)];
+
+    const fetchImpl: typeof fetch = async () => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (reads < chunks.length) {
+            controller.enqueue(chunks[reads]);
+            reads += 1;
+          }
+        },
+      });
+      return sseResponse(body);
+    };
+
+    const backend = createBackend({ apiKey: plantedKey }, fetchImpl);
+    const handle = await backend.start(createRequest());
+    const iterator = handle.events[Symbol.asyncIterator]();
+
+    const first = await iterator.next();
+    expect(first).toEqual({ value: { type: "text-delta", text: "first" }, done: false });
+
+    await vi.waitFor(() => {
+      expect(reads).toBe(2);
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    await handle.abort();
+
+    const remaining: TutorStreamEvent[] = [];
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) {
+        break;
+      }
+      remaining.push(next.value);
+    }
+
+    expect(remaining.filter((event) => event.type === "text-delta")).toEqual([]);
+  });
+
   it("treats abort after done as a safe no-op that emits no extra events", async () => {
     const backend = createBackend(
       { apiKey: plantedKey },
@@ -524,6 +570,14 @@ describe("OpenAICompatibleBackend HTTP and network error mapping", () => {
     expect(mapFetchError(Object.assign(new Error("timed out"), { name: "TimeoutError" })).code).toBe("timeout");
     expect(mapEmbeddedStreamError({ error: { code: "invalid_api_key", message: "nope" } }).code).toBe("auth");
   });
+
+  it("maps space-separated embedded stream errors onto auth, quota, and rate-limit", () => {
+    expect(mapEmbeddedStreamError({ error: { message: "Invalid API key" } }).code).toBe("auth");
+    expect(mapEmbeddedStreamError({ error: { message: "Authentication error" } }).code).toBe("auth");
+    expect(mapEmbeddedStreamError({ error: { message: "Insufficient Balance" } }).code).toBe("quota");
+    expect(mapEmbeddedStreamError({ error: { message: "Insufficient quota" } }).code).toBe("quota");
+    expect(mapEmbeddedStreamError({ error: { message: "Rate limit exceeded" } }).code).toBe("rate-limit");
+  });
 });
 
 describe("OpenAICompatibleBackend secret redaction and masking", () => {
@@ -602,6 +656,7 @@ describe("OpenAICompatibleBackend secret redaction and masking", () => {
     });
     expect(truncated401.message).not.toContain("custom_provider");
     expect(truncated401.message).not.toContain(customSecret);
+    expect(truncated401.message).not.toContain("cust");
 
     const headers = redactHeaders(
       {

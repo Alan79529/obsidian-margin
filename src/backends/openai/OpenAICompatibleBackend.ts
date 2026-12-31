@@ -62,11 +62,14 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
     this.items.push(item);
   }
 
-  close(): void {
+  close(discardQueued = false): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    if (discardQueued) {
+      this.items.length = 0;
+    }
     while (this.waiters.length > 0) {
       const waiter = this.waiters.shift();
       waiter?.({ value: undefined as never, done: true });
@@ -137,10 +140,30 @@ function normalizeModelOption(entry: string | OpenAIModelOption): OpenAIModelOpt
   return { id, label: label && label.length > 0 ? label : id };
 }
 
-async function readBoundedBodyText(response: Response, maxChars: number): Promise<string> {
+function errorBodyReadOverlap(extraSecrets?: readonly string[]): number {
+  let maxSecretLength = 0;
+  for (const secret of extraSecrets ?? []) {
+    if (typeof secret === "string" && secret.length > maxSecretLength) {
+      maxSecretLength = secret.length;
+    }
+  }
+  return Math.max(512, maxSecretLength + 64);
+}
+
+async function readBoundedBodyText(
+  response: Response,
+  maxChars: number,
+  extraSecrets?: readonly string[],
+): Promise<string> {
+  const overlap = errorBodyReadOverlap(extraSecrets);
+  const readLimit = maxChars + overlap;
+
+  const redactThenBound = (text: string): string =>
+    redactSecrets(text, extraSecrets).slice(0, maxChars);
+
   if (!response.body) {
     const text = await response.text();
-    return text.slice(0, maxChars);
+    return redactThenBound(text.slice(0, readLimit));
   }
 
   const reader = response.body.getReader();
@@ -148,15 +171,15 @@ async function readBoundedBodyText(response: Response, maxChars: number): Promis
   let output = "";
 
   try {
-    while (output.length < maxChars) {
+    while (output.length < readLimit) {
       const { done, value } = await reader.read();
       if (done) {
         output += decoder.decode();
         break;
       }
       output += decoder.decode(value, { stream: true });
-      if (output.length >= maxChars) {
-        output = output.slice(0, maxChars);
+      if (output.length >= readLimit) {
+        output = output.slice(0, readLimit);
         break;
       }
     }
@@ -173,7 +196,7 @@ async function readBoundedBodyText(response: Response, maxChars: number): Promis
     }
   }
 
-  return output.slice(0, maxChars);
+  return redactThenBound(output.slice(0, readLimit));
 }
 
 /**
@@ -332,7 +355,7 @@ export class OpenAICompatibleBackend implements TutorBackend {
       terminated = true;
       parser.cancel();
       clearRequestTimeout();
-      queue.close();
+      queue.close(true);
       try {
         controller.abort();
       } catch {
@@ -434,9 +457,8 @@ export class OpenAICompatibleBackend implements TutorBackend {
           return;
         }
 
-        clearRequestTimeout();
-
         if (aborted) {
+          clearRequestTimeout();
           await response.body?.cancel().catch(() => {
             // Best-effort body cancel on race with abort().
           });
@@ -444,6 +466,7 @@ export class OpenAICompatibleBackend implements TutorBackend {
         }
 
         if (timedOut) {
+          clearRequestTimeout();
           await response.body?.cancel().catch(() => {
             // Best-effort body cancel on race with timeout.
           });
@@ -458,8 +481,9 @@ export class OpenAICompatibleBackend implements TutorBackend {
         if (!response.ok) {
           let bodyText = "";
           try {
-            bodyText = await readBoundedBodyText(response, MAX_ERROR_BODY_CHARS);
+            bodyText = await readBoundedBodyText(response, MAX_ERROR_BODY_CHARS, extraSecrets);
           } catch (error) {
+            clearRequestTimeout();
             if (aborted) {
               return;
             }
@@ -472,10 +496,24 @@ export class OpenAICompatibleBackend implements TutorBackend {
             emitEvent({ type: "error", code: mapped.code, message: mapped.message });
             return;
           }
+          clearRequestTimeout();
+          if (aborted) {
+            return;
+          }
+          if (timedOut) {
+            emitEvent({
+              type: "error",
+              code: "timeout",
+              message: redactSecrets("The request timed out. Please retry.", extraSecrets),
+            });
+            return;
+          }
           const mapped = mapHttpStatusError(response.status, bodyText, { extraSecrets });
           emitEvent({ type: "error", code: mapped.code, message: mapped.message });
           return;
         }
+
+        clearRequestTimeout();
 
         if (!response.body) {
           emitEvent({

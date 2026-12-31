@@ -12,9 +12,9 @@ export interface OpenAIErrorMappingOptions {
 
 const MAX_ERROR_SNIPPET_CHARS = 240;
 const AUTH_HINT =
-  /\b(401|unauthorized|unauthenticated|invalid[_-]?api[_-]?key|authentication[_-]?error|invalid[_-]?authentication)\b/i;
-const QUOTA_HINT = /\b(402|quota|billing|insufficient[_-]?quota|insufficient[_-]?balance|payment)\b/i;
-const RATE_LIMIT_HINT = /\b(429|rate[_-]?limit(?:ed|[_-]?exceeded)?)\b/i;
+  /\b(401|unauthorized|unauthenticated|invalid[\s_-]?api[\s_-]?key|authentication[\s_-]?error|invalid[\s_-]?authentication)\b/i;
+const QUOTA_HINT = /\b(402|quota|billing|insufficient[\s_-]?quota|insufficient[\s_-]?balance|payment)\b/i;
+const RATE_LIMIT_HINT = /\b(429|rate[\s_-]?limit(?:ed|[\s_-]?exceeded)?)\b/i;
 const TIMEOUT_HINT = /\b(408|504|timeout|timed out|etimedout)\b/i;
 const OFFLINE_HINT =
   /\b(fetch failed|failed to fetch|network|offline|enotfound|econnrefused|econnreset|eai_again|err_network)\b/i;
@@ -133,7 +133,10 @@ function classifyHint(text: string): TutorErrorCode | undefined {
 /**
  * Extract a concise error message from an HTTP error body.
  */
-export function extractErrorMessageFromBody(bodyText: string): string | undefined {
+export function extractErrorMessageFromBody(
+  bodyText: string,
+  extraSecrets?: readonly string[],
+): string | undefined {
   const trimmed = bodyText.trim();
   if (trimmed.length === 0) {
     return undefined;
@@ -149,21 +152,21 @@ export function extractErrorMessageFromBody(bodyText: string): string | undefine
     const nestedError = asRecord(obj.error);
     const nestedMessage = nestedError ? asString(nestedError.message) : undefined;
     if (nestedMessage && nestedMessage.trim().length > 0) {
-      return nestedMessage.trim();
+      return redactSecrets(nestedMessage.trim(), extraSecrets);
     }
 
     if (typeof obj.error === "string" && obj.error.trim().length > 0) {
-      return obj.error.trim();
+      return redactSecrets(obj.error.trim(), extraSecrets);
     }
 
     const direct = asString(obj.message);
     if (direct && direct.trim().length > 0) {
-      return direct.trim();
+      return redactSecrets(direct.trim(), extraSecrets);
     }
 
     return undefined;
   } catch {
-    const snippet = collapseSnippet(trimmed);
+    const snippet = collapseSnippet(redactSecrets(trimmed, extraSecrets));
     return snippet.length > 0 ? snippet : undefined;
   }
 }
@@ -177,7 +180,7 @@ export function mapHttpStatusError(
   options?: OpenAIErrorMappingOptions,
 ): MappedTutorError {
   const extraSecrets = options?.extraSecrets;
-  const detail = bodyText !== undefined ? extractErrorMessageFromBody(bodyText) : undefined;
+  const detail = bodyText !== undefined ? extractErrorMessageFromBody(bodyText, extraSecrets) : undefined;
   const hintSource = `${detail ?? ""} ${bodyText ?? ""}`;
 
   if (status === 401) {
@@ -358,21 +361,21 @@ export function mapEmbeddedStreamError(
   if (
     fields.status === 401 ||
     fields.code === "401" ||
-    /invalid[_-]?api[_-]?key/i.test(haystack) ||
-    /authentication[_-]?error/i.test(haystack)
+    /invalid[\s_-]?api[\s_-]?key/i.test(haystack) ||
+    /authentication[\s_-]?error/i.test(haystack)
   ) {
     code = "auth";
   } else if (
     fields.status === 402 ||
     fields.code === "402" ||
-    /insufficient[_-]?quota/i.test(haystack) ||
-    /insufficient[_-]?balance/i.test(haystack)
+    /insufficient[\s_-]?quota/i.test(haystack) ||
+    /insufficient[\s_-]?balance/i.test(haystack)
   ) {
     code = "quota";
   } else if (
     fields.status === 429 ||
     fields.code === "429" ||
-    /rate[_-]?limit[_-]?exceeded/i.test(haystack)
+    /rate[\s_-]?limit[\s_-]?exceeded/i.test(haystack)
   ) {
     code = "rate-limit";
   } else if (
