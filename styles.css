@@ -1,0 +1,29 @@
+/* Lectio minimal scaffold styles — Obsidian CSS variables only */
+
+.lectio-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+
+.lectio-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-4-2);
+  padding: var(--size-4-2) var(--size-4-3);
+  background-color: var(--background-secondary);
+  border-bottom: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+}
+
+.lectio-muted {
+  color: var(--text-muted);
+}
+
+.lectio-accent {
+  color: var(--interactive-accent);
+}

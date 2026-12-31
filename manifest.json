@@ -1,0 +1,10 @@
+{
+  "id": "lectio",
+  "name": "Lectio",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "A vendor-neutral reading tutor sidebar for Obsidian Desktop with local Cursor CLI and OpenAI-compatible backends.",
+  "author": "Alan79529",
+  "authorUrl": "https://github.com/Alan79529/obsidian-margin",
+  "isDesktopOnly": true
+}
