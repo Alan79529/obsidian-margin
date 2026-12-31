@@ -1,22 +1,17 @@
 import { Component, ItemView, MarkdownRenderer, setIcon, WorkspaceLeaf } from "obsidian";
 import { LEARNING_MODES, getLearningMode } from "../core/modes";
-import type {
-  BackendRegistry,
-  LearningModeId,
-  TutorBackend,
-  TutorMessage,
-  TutorModel,
-  TutorRunHandle,
-} from "../core/types";
+import type { BackendRegistry, LearningModeId, TutorBackend } from "../core/types";
 import type { LectioSettings } from "../storage/settings";
 import {
   type AssistantTurnState,
   type ContextChipSnapshot,
   type ContextChipStore,
+  ConversationStore,
   type FriendlyError,
+  ModelDiscoveryController,
+  type ModelDiscoveryState,
+  RunLifecycleController,
   ThrottledRenderer,
-  applyStreamEventToTurn,
-  cancelAssistantTurn,
   createAssistantTurnState,
   formatFriendlyError,
   formatSelectionLabel,
@@ -72,14 +67,6 @@ interface AssistantTranscriptEntry {
 
 type TranscriptEntry = UserTranscriptEntry | AssistantTranscriptEntry;
 
-interface ActiveRun {
-  runId: string;
-  token: number;
-  handle: TutorRunHandle | null;
-  entry: AssistantTranscriptEntry;
-  aborted: boolean;
-}
-
 async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
@@ -105,51 +92,22 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function flashCopiedFeedback(
-  button: HTMLButtonElement,
-  defaultLabel: string,
-  defaultIcon?: string,
-): void {
-  button.addClass("is-copied");
-  button.empty();
-  if (defaultIcon) {
-    const iconSpan = button.createSpan();
-    setIcon(iconSpan, "check");
-  }
-  button.createSpan({ text: "Copied" });
-
-  window.setTimeout(() => {
-    if (!button.isConnected) {
-      return;
-    }
-    button.removeClass("is-copied");
-    button.empty();
-    if (defaultIcon) {
-      const iconSpan = button.createSpan();
-      setIcon(iconSpan, defaultIcon);
-    }
-    button.createSpan({ text: defaultLabel });
-  }, COPY_FEEDBACK_MS);
-}
-
 /**
  * Right-sidebar Obsidian ItemView for Lectio.
  * Talks exclusively to `BackendRegistry`, `TutorBackend`, `TutorStreamEvent`, and capability flags.
  */
 export class LectioView extends ItemView {
   private readonly host: LectioViewHost;
+  private readonly conversationStore = new ConversationStore();
+  private readonly modelDiscovery = new ModelDiscoveryController();
+  private readonly runController = new RunLifecycleController();
+  private readonly copyTimers = new Set<number>();
 
   private activeBackendId = "";
-  private activeModelId = "";
   private activeMode: LearningModeId = "plain";
-  private discoveredModels: TutorModel[] = [];
-  private isLoadingModels = false;
-  private modelLoadSeq = 0;
-
   private entries: TranscriptEntry[] = [];
-  private history: TutorMessage[] = [];
-  private activeSessionByBackendNote = new Map<string, string>();
-  private activeRun: ActiveRun | null = null;
+  private activeAssistantEntry: AssistantTranscriptEntry | null = null;
+  private isPreparingRun = false;
   private runCounter = 0;
   private activeError: FriendlyError | null = null;
   private isClosed = false;
@@ -214,24 +172,46 @@ export class LectioView extends ItemView {
     this.isClosed = true;
     this.unsubscribeContext?.();
     this.unsubscribeContext = null;
+    this.clearCopyTimers();
+    this.modelDiscovery.dispose();
     await this.abortActiveRun();
+    await this.runController.dispose();
     this.disposeTranscriptEntries();
   }
 
   /**
    * Called by the plugin when settings are updated in SettingsTab.
    */
-  async onSettingsUpdated(): Promise<void> {
+  async onSettingsUpdated(options?: { refreshModels?: boolean }): Promise<void> {
     if (this.isClosed || !this.backendSelectEl) {
       return;
     }
+    const previousBackendId = this.activeBackendId;
     const existing = this.host.registry.get(this.activeBackendId);
     if (!existing) {
       this.activeBackendId = this.safeGetDefaultBackend()?.id ?? "";
     }
     this.renderBackendOptions();
     this.renderContextChips(this.host.contextStore.getSnapshot());
-    await this.loadModelsForActiveBackend();
+
+    const backendChanged = previousBackendId !== this.activeBackendId;
+    if ((options?.refreshModels === true || backendChanged) && !this.isBusyStreaming()) {
+      await this.loadModelsForActiveBackend();
+    }
+  }
+
+  /**
+   * Migrate per-note in-memory session & history keys when a vault note is renamed.
+   */
+  handleNoteRename(oldPath: string, newPath: string): void {
+    this.conversationStore.handleNoteRename(oldPath, newPath);
+  }
+
+  /**
+   * Drop per-note in-memory session & history keys when a vault note is deleted.
+   */
+  handleNoteDelete(deletedPath: string): void {
+    this.conversationStore.handleNoteDelete(deletedPath);
   }
 
   /**
@@ -240,7 +220,7 @@ export class LectioView extends ItemView {
   async triggerMode(modeId: LearningModeId): Promise<void> {
     this.activeMode = modeId;
     this.renderModeSelection();
-    if (this.activeRun) {
+    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
       return;
     }
     const snapshot = this.host.contextStore.getSnapshot();
@@ -257,26 +237,18 @@ export class LectioView extends ItemView {
    * Abort any in-flight tutor run cleanly.
    */
   async abortActiveRun(): Promise<void> {
-    const run = this.activeRun;
-    if (!run) {
-      return;
-    }
-    run.aborted = true;
-    this.activeRun = null;
-
-    run.entry.state = cancelAssistantTurn(run.entry.state);
-    this.syncAssistantTurnDom(run.entry);
-    this.syncComposerControls();
-
-    try {
-      if (run.handle) {
-        await run.handle.abort();
+    const entry = this.activeAssistantEntry;
+    this.isPreparingRun = false;
+    await this.runController.abortActiveRun();
+    if (entry) {
+      await entry.renderer.flush();
+      entry.renderer.dispose();
+      if (this.activeAssistantEntry === entry) {
+        this.activeAssistantEntry = null;
       }
-    } catch {
-      // Best-effort abort; UI is already restored to idle.
-    } finally {
-      await run.entry.renderer.flush();
-      run.entry.renderer.dispose();
+    }
+    if (!this.isClosed) {
+      this.syncComposerControls();
     }
   }
 
@@ -306,26 +278,35 @@ export class LectioView extends ItemView {
     });
 
     const controlsEl = headerEl.createDiv({ cls: "lectio-controls" });
-    const backendWrapEl = controlsEl.createDiv({ cls: "lectio-select-wrap lectio-select-wrap-backend" });
+    const backendWrapEl = controlsEl.createDiv({
+      cls: "lectio-select-wrap lectio-select-wrap-backend",
+    });
     this.backendSelectEl = backendWrapEl.createEl("select", {
       cls: "lectio-select",
       attr: { "aria-label": "Backend" },
     });
     this.backendSelectEl.addEventListener("change", () => {
+      if (this.isBusyStreaming()) {
+        this.backendSelectEl.value = this.activeBackendId;
+        return;
+      }
       this.activeBackendId = this.backendSelectEl.value;
       this.renderContextChips(this.host.contextStore.getSnapshot());
       void this.loadModelsForActiveBackend();
     });
 
-    const modelWrapEl = controlsEl.createDiv({ cls: "lectio-select-wrap lectio-select-wrap-model" });
+    const modelWrapEl = controlsEl.createDiv({
+      cls: "lectio-select-wrap lectio-select-wrap-model",
+    });
     this.modelSelectEl = modelWrapEl.createEl("select", {
       cls: "lectio-select",
       attr: { "aria-label": "Model" },
     });
     this.modelSelectEl.addEventListener("change", () => {
-      this.activeModelId = this.modelSelectEl.value;
-      if (this.activeBackendId && this.activeModelId) {
-        void this.host.rememberModel(this.activeBackendId, this.activeModelId);
+      const selected = this.modelSelectEl.value;
+      this.modelDiscovery.selectModel(selected);
+      if (this.activeBackendId && selected) {
+        void this.host.rememberModel(this.activeBackendId, selected);
       }
     });
 
@@ -335,6 +316,9 @@ export class LectioView extends ItemView {
     });
     setIcon(this.refreshModelsBtnEl, "refresh-cw");
     this.refreshModelsBtnEl.addEventListener("click", () => {
+      if (this.isBusyStreaming()) {
+        return;
+      }
       void this.loadModelsForActiveBackend();
     });
 
@@ -437,6 +421,10 @@ export class LectioView extends ItemView {
     return this.host.registry.get(this.activeBackendId) ?? this.safeGetDefaultBackend();
   }
 
+  private isBusyStreaming(): boolean {
+    return this.isPreparingRun || this.runController.isStreaming();
+  }
+
   private renderBackendOptions(): void {
     const backends = this.host.registry.list();
     this.backendSelectEl.empty();
@@ -463,79 +451,49 @@ export class LectioView extends ItemView {
 
   private async loadModelsForActiveBackend(): Promise<void> {
     const backend = this.getActiveBackend();
-    const seq = ++this.modelLoadSeq;
+    const savedModelId = backend
+      ? this.host.getSettings().selectedModelByBackend[backend.id]
+      : undefined;
 
-    if (!backend) {
-      this.discoveredModels = [];
-      this.activeModelId = "";
-      this.renderModelOptions("No backend available");
-      return;
-    }
-
-    this.refreshModelsBtnEl.style.display = backend.capabilities.modelDiscovery ? "" : "none";
-    this.isLoadingModels = true;
-    this.refreshModelsBtnEl.addClass("is-loading");
-    this.refreshModelsBtnEl.disabled = true;
-    this.renderModelOptions("Loading models…");
-
-    try {
-      const models = await backend.listModels();
-      if (this.isClosed || seq !== this.modelLoadSeq) {
-        return;
+    this.refreshModelsBtnEl.style.display = backend?.capabilities.modelDiscovery ? "" : "none";
+    await this.modelDiscovery.loadForBackend(backend, savedModelId, (state) => {
+      if (!this.isClosed) {
+        this.renderModelDiscoveryState(state);
       }
-      this.discoveredModels = models;
-      const savedModel = this.host.getSettings().selectedModelByBackend[backend.id];
-      const matchedSaved = savedModel && models.some((m) => m.id === savedModel) ? savedModel : undefined;
-      this.activeModelId = matchedSaved ?? models[0]?.id ?? "";
-      this.renderModelOptions();
-    } catch {
-      if (this.isClosed || seq !== this.modelLoadSeq) {
-        return;
-      }
-      this.discoveredModels = [];
-      const fallbackSaved = this.host.getSettings().selectedModelByBackend[backend.id] ?? "";
-      this.activeModelId = fallbackSaved;
-      this.renderModelOptions(fallbackSaved ? undefined : "Default model (unavailable)");
-    } finally {
-      if (!this.isClosed && seq === this.modelLoadSeq) {
-        this.isLoadingModels = false;
-        this.refreshModelsBtnEl.removeClass("is-loading");
-        this.refreshModelsBtnEl.disabled = false;
-        this.syncComposerControls();
-      }
-    }
+    });
   }
 
-  private renderModelOptions(placeholderLabel?: string): void {
+  private renderModelDiscoveryState(state: ModelDiscoveryState): void {
     this.modelSelectEl.empty();
 
-    if (this.isLoadingModels && placeholderLabel) {
-      this.modelSelectEl.createEl("option", { value: "", text: placeholderLabel });
-      this.modelSelectEl.disabled = true;
+    this.refreshModelsBtnEl.toggleClass("is-loading", state.isLoading);
+
+    if (state.isLoading) {
+      this.modelSelectEl.createEl("option", { value: "", text: "Loading models…" });
+      this.syncComposerControls();
       return;
     }
 
-    if (this.discoveredModels.length === 0) {
-      const value = this.activeModelId;
+    if (state.models.length === 0) {
       this.modelSelectEl.createEl("option", {
-        value,
-        text: value || placeholderLabel || "Default model",
+        value: state.activeModelId,
+        text: state.activeModelId || state.errorMessage || "Default model",
       });
-      this.modelSelectEl.disabled = false;
+      this.syncComposerControls();
       return;
     }
 
-    for (const model of this.discoveredModels) {
+    for (const model of state.models) {
       const option = this.modelSelectEl.createEl("option", {
         value: model.id,
         text: model.label || model.id,
       });
-      if (model.id === this.activeModelId) {
+      if (model.id === state.activeModelId) {
         option.selected = true;
       }
     }
-    this.modelSelectEl.disabled = false;
-    this.modelSelectEl.value = this.activeModelId;
+    this.modelSelectEl.value = state.activeModelId;
+    this.syncComposerControls();
   }
 
   // ── Context Chips & Learning Mode Row ────────────────────────────────────────
@@ -631,7 +589,7 @@ export class LectioView extends ItemView {
     this.activeMode = modeId;
     this.renderModeSelection();
 
-    if (this.activeRun) {
+    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
       return;
     }
 
@@ -680,7 +638,6 @@ export class LectioView extends ItemView {
     this.clearEmptyState();
     const rootEl = this.transcriptEl.createDiv({ cls: "lectio-msg lectio-msg-assistant" });
 
-    // Collapsible reasoning section
     const reasoningEl = rootEl.createEl("details", { cls: "lectio-reasoning" });
     reasoningEl.style.display = "none";
     const summaryEl = reasoningEl.createEl("summary", { cls: "lectio-reasoning-summary" });
@@ -689,22 +646,18 @@ export class LectioView extends ItemView {
     const reasoningSummaryTextEl = summaryEl.createSpan({ text: "Thinking…" });
     const reasoningBodyEl = reasoningEl.createDiv({ cls: "lectio-reasoning-body" });
 
-    // Streaming status indicator
     const statusEl = rootEl.createDiv({ cls: "lectio-status-line" });
     statusEl.createSpan({ cls: "lectio-pulse-dot" });
     const statusTextEl = statusEl.createSpan({ text: "Thinking…" });
 
-    // Markdown body
     const bodyEl = rootEl.createDiv({ cls: "lectio-msg-body markdown-rendered" });
 
-    // Cancelled note
     const cancelledEl = rootEl.createDiv({
       cls: "lectio-msg-cancelled",
       text: "Stopped",
     });
     cancelledEl.style.display = "none";
 
-    // Footer (1-click Copy + reserved extension slot for Issue #5 Distill Cards)
     const footerEl = rootEl.createDiv({ cls: "lectio-msg-footer" });
     footerEl.style.display = "none";
     const leftActionsEl = footerEl.createDiv({ cls: "lectio-msg-actions-left" });
@@ -756,7 +709,7 @@ export class LectioView extends ItemView {
       }
       void copyTextToClipboard(content).then((ok) => {
         if (ok) {
-          flashCopiedFeedback(copyBtnEl, "Copy", "copy");
+          this.flashCopiedFeedback(copyBtnEl, "Copy", "copy");
         }
       });
     });
@@ -826,7 +779,7 @@ export class LectioView extends ItemView {
         const codeText = codeEl.textContent ?? "";
         void copyTextToClipboard(codeText).then((ok) => {
           if (ok) {
-            flashCopiedFeedback(btn, "Copy");
+            this.flashCopiedFeedback(btn, "Copy");
           }
         });
       });
@@ -834,10 +787,45 @@ export class LectioView extends ItemView {
     }
   }
 
+  private flashCopiedFeedback(
+    button: HTMLButtonElement,
+    defaultLabel: string,
+    defaultIcon?: string,
+  ): void {
+    button.addClass("is-copied");
+    button.empty();
+    if (defaultIcon) {
+      const iconSpan = button.createSpan();
+      setIcon(iconSpan, "check");
+    }
+    button.createSpan({ text: "Copied" });
+
+    const timerId = window.setTimeout(() => {
+      this.copyTimers.delete(timerId);
+      if (this.isClosed || !button.isConnected) {
+        return;
+      }
+      button.removeClass("is-copied");
+      button.empty();
+      if (defaultIcon) {
+        const iconSpan = button.createSpan();
+        setIcon(iconSpan, defaultIcon);
+      }
+      button.createSpan({ text: defaultLabel });
+    }, COPY_FEEDBACK_MS);
+    this.copyTimers.add(timerId);
+  }
+
+  private clearCopyTimers(): void {
+    for (const timerId of this.copyTimers) {
+      window.clearTimeout(timerId);
+    }
+    this.copyTimers.clear();
+  }
+
   private syncAssistantTurnDom(entry: AssistantTranscriptEntry): void {
     const { state } = entry;
 
-    // Reasoning section visibility & open/collapsed sync
     if (state.reasoning.length > 0) {
       entry.reasoningEl.style.display = "";
       entry.reasoningEl.open = state.reasoningOpen;
@@ -848,7 +836,6 @@ export class LectioView extends ItemView {
       entry.reasoningEl.style.display = "none";
     }
 
-    // Status line while streaming and awaiting text
     if (state.status === "streaming" && state.text.length === 0) {
       entry.statusEl.style.display = "";
       entry.statusTextEl.textContent = state.statusMessage ?? "Thinking…";
@@ -856,10 +843,8 @@ export class LectioView extends ItemView {
       entry.statusEl.style.display = "none";
     }
 
-    // Cancelled indicator
     entry.cancelledEl.style.display = state.status === "cancelled" ? "" : "none";
 
-    // Footer visible once finished (or cancelled with partial text)
     const showFooter = state.status !== "streaming" && state.text.trim().length > 0;
     entry.footerEl.style.display = showFooter ? "" : "none";
   }
@@ -867,7 +852,7 @@ export class LectioView extends ItemView {
   // ── Submission & Streaming Loop ──────────────────────────────────────────────
 
   private async handleSendClick(): Promise<void> {
-    if (this.activeRun) {
+    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
       return;
     }
     const prompt = this.composerInputEl.value.trim();
@@ -880,15 +865,18 @@ export class LectioView extends ItemView {
   }
 
   private async submitPrompt(prompt: string): Promise<void> {
-    if (this.activeRun) {
+    if (this.isBusyStreaming() || this.modelDiscovery.getState().isLoading) {
       return;
     }
 
     const backend = this.getActiveBackend();
     if (!backend) {
-      this.setError(
-        formatFriendlyError("unknown", "No tutor backend is registered."),
-      );
+      this.setError(formatFriendlyError("unknown", "No tutor backend is registered."));
+      return;
+    }
+
+    const modelState = this.modelDiscovery.getState();
+    if (modelState.backendId !== backend.id || modelState.isLoading) {
       return;
     }
 
@@ -899,28 +887,23 @@ export class LectioView extends ItemView {
     const token = ++this.runCounter;
     const runId = `lectio-${Date.now()}-${token}`;
     const mode = this.activeMode;
-    const sessionKey = `${backend.id}::${notePath}`;
+
     const existingSessionId = backend.capabilities.sessionResume
-      ? this.activeSessionByBackendNote.get(sessionKey)
+      ? this.conversationStore.getSessionId(backend.id, notePath)
       : undefined;
+    const requestHistory = this.conversationStore.buildRequestHistory(
+      backend.id,
+      notePath,
+      Boolean(existingSessionId),
+    );
     const extraDirs = backend.capabilities.addDir ? this.host.getExtraDirs(backend) : undefined;
 
     this.appendUserMessage(mode, prompt);
     const assistantEntry = this.createAssistantMessage(runId, notePath);
-
-    // Reserve activeRun BEFORE async note read and backend.start() so rapid double-clicks
-    // cannot launch overlapping runs and Stop during startup cancels cleanly.
-    const currentRun: ActiveRun = {
-      runId,
-      token,
-      handle: null,
-      entry: assistantEntry,
-      aborted: false,
-    };
-    this.activeRun = currentRun;
+    this.activeAssistantEntry = assistantEntry;
+    this.isPreparingRun = true;
     this.syncComposerControls();
 
-    const secrets = this.host.getConfiguredSecrets();
     let noteBody = "";
     if (snapshot.includeNote && notePath.length > 0) {
       try {
@@ -930,121 +913,62 @@ export class LectioView extends ItemView {
       }
     }
 
-    if (this.isClosed || currentRun.aborted || this.activeRun?.token !== token) {
+    if (this.isClosed || !this.isPreparingRun || this.activeAssistantEntry !== assistantEntry) {
       assistantEntry.renderer.dispose();
       return;
     }
+    this.isPreparingRun = false;
 
-    let handle: TutorRunHandle;
+    const secrets = this.host.getConfiguredSecrets();
     try {
-      handle = await backend.start({
+      await this.runController.startRun({
         runId,
-        notePath: notePath || "Untitled.md",
-        noteBody,
-        selection: snapshot.selection?.text,
-        mode,
-        userPrompt: prompt,
-        modelId: this.activeModelId,
-        sessionId: existingSessionId,
-        history: this.history.slice(),
-        extraDirs,
+        backend,
+        extraSecrets: secrets,
+        request: {
+          runId,
+          notePath: notePath || "Untitled.md",
+          noteBody,
+          selection: snapshot.selection?.text,
+          mode,
+          userPrompt: prompt,
+          modelId: modelState.activeModelId,
+          sessionId: existingSessionId,
+          history: requestHistory,
+          extraDirs,
+        },
+        callbacks: {
+          onStateChange: (nextState) => {
+            assistantEntry.state = nextState;
+            if (!this.isClosed) {
+              this.syncAssistantTurnDom(assistantEntry);
+              this.syncComposerControls();
+            }
+          },
+          onTextDelta: (fullText) => {
+            assistantEntry.renderer.schedule(fullText);
+          },
+          onDone: async (doneState) => {
+            await assistantEntry.renderer.flush();
+            if (doneState.sessionId && notePath.length > 0) {
+              this.conversationStore.setSessionId(backend.id, notePath, doneState.sessionId);
+            }
+            if (doneState.text.length > 0) {
+              this.conversationStore.appendTurn(backend.id, notePath, prompt, doneState.text);
+            }
+          },
+          onError: async (errorState) => {
+            await assistantEntry.renderer.flush();
+            if (errorState.error) {
+              this.setError(errorState.error);
+            }
+          },
+        },
       });
-    } catch (error) {
-      if (!this.isClosed && !currentRun.aborted && this.activeRun?.token === token) {
-        const raw = error instanceof Error ? error.message : String(error);
-        const friendly = formatFriendlyError("unknown", raw, secrets);
-        assistantEntry.state = applyStreamEventToTurn(
-          assistantEntry.state,
-          { type: "error", code: friendly.code, message: friendly.message },
-          secrets,
-        );
-        this.syncAssistantTurnDom(assistantEntry);
-        this.setError(friendly);
-      }
-      assistantEntry.renderer.dispose();
-      if (this.activeRun?.token === token) {
-        this.activeRun = null;
-      }
-      if (!this.isClosed) {
-        this.syncComposerControls();
-      }
-      return;
-    }
-
-    currentRun.handle = handle;
-
-    if (this.isClosed || currentRun.aborted || this.activeRun?.token !== token) {
-      try {
-        await handle.abort();
-      } catch {
-        // Best-effort abort when user stopped while backend.start() was in-flight.
-      }
-      assistantEntry.renderer.dispose();
-      return;
-    }
-
-    try {
-      for await (const event of handle.events) {
-        if (this.isClosed || currentRun.aborted || this.activeRun?.token !== token) {
-          break;
-        }
-
-        assistantEntry.state = applyStreamEventToTurn(assistantEntry.state, event, secrets);
-        this.syncAssistantTurnDom(assistantEntry);
-
-        if (event.type === "text-delta") {
-          assistantEntry.renderer.schedule(assistantEntry.state.text);
-        } else if (event.type === "done") {
-          await assistantEntry.renderer.flush();
-          if (event.sessionId && notePath.length > 0) {
-            this.activeSessionByBackendNote.set(sessionKey, event.sessionId);
-          }
-          if (assistantEntry.state.text.length > 0) {
-            this.history.push(
-              { role: "user", content: prompt },
-              { role: "assistant", content: assistantEntry.state.text },
-            );
-          }
-        } else if (event.type === "error") {
-          await assistantEntry.renderer.flush();
-          if (assistantEntry.state.error) {
-            this.setError(assistantEntry.state.error);
-          }
-        }
-      }
-
-      // If stream ended cleanly without an explicit done/error event and was not aborted
-      if (
-        !this.isClosed &&
-        !currentRun.aborted &&
-        this.activeRun?.token === token &&
-        assistantEntry.state.status === "streaming"
-      ) {
-        assistantEntry.state = applyStreamEventToTurn(
-          assistantEntry.state,
-          { type: "done" },
-          secrets,
-        );
-        this.syncAssistantTurnDom(assistantEntry);
-        await assistantEntry.renderer.flush();
-      }
-    } catch (error) {
-      if (!this.isClosed && !currentRun.aborted && this.activeRun?.token === token) {
-        const raw = error instanceof Error ? error.message : String(error);
-        const friendly = formatFriendlyError("unknown", raw, secrets);
-        assistantEntry.state = applyStreamEventToTurn(
-          assistantEntry.state,
-          { type: "error", code: friendly.code, message: friendly.message },
-          secrets,
-        );
-        this.syncAssistantTurnDom(assistantEntry);
-        await assistantEntry.renderer.flush();
-        this.setError(friendly);
-      }
     } finally {
       assistantEntry.renderer.dispose();
-      if (this.activeRun?.token === token) {
-        this.activeRun = null;
+      if (this.activeAssistantEntry === assistantEntry) {
+        this.activeAssistantEntry = null;
       }
       if (!this.isClosed) {
         this.syncAssistantTurnDom(assistantEntry);
@@ -1094,10 +1018,9 @@ export class LectioView extends ItemView {
     await this.abortActiveRun();
     this.disposeTranscriptEntries();
     this.entries = [];
-    this.history = [];
     const notePath = this.host.contextStore.getSnapshot().notePath ?? "";
     if (this.activeBackendId) {
-      this.activeSessionByBackendNote.delete(`${this.activeBackendId}::${notePath}`);
+      this.conversationStore.clear(this.activeBackendId, notePath);
     }
     this.setError(null);
     this.transcriptEl.empty();
@@ -1121,15 +1044,19 @@ export class LectioView extends ItemView {
     if (!this.sendBtnEl || !this.stopBtnEl || !this.composerInputEl) {
       return;
     }
-    const streaming = this.activeRun !== null;
+    const streaming = this.isBusyStreaming();
+    const loadingModels = this.modelDiscovery.getState().isLoading;
+
     this.sendBtnEl.style.display = streaming ? "none" : "";
     this.stopBtnEl.style.display = streaming ? "" : "none";
-    this.sendBtnEl.disabled = streaming || this.composerInputEl.value.trim().length === 0;
+    this.sendBtnEl.disabled =
+      streaming || loadingModels || this.composerInputEl.value.trim().length === 0;
     this.backendSelectEl.disabled = streaming;
-    this.modelSelectEl.disabled = streaming || this.isLoadingModels;
+    this.modelSelectEl.disabled = streaming || loadingModels;
+    this.refreshModelsBtnEl.disabled = streaming || loadingModels;
 
     for (const btn of this.modeButtons.values()) {
-      btn.disabled = streaming;
+      btn.disabled = streaming || loadingModels;
     }
   }
 

@@ -13,10 +13,24 @@ import {
   parseMultilineList,
 } from "../storage/settings";
 
+const TEXT_DEBOUNCE_MS = 350;
+
+export interface UpdateSettingsOptions {
+  refreshModels?: boolean;
+}
+
 export interface LectioSettingsHost {
   readonly registry: BackendRegistry;
   getSettings(): LectioSettings;
-  updateSettings(mutator: (settings: LectioSettings) => void): Promise<void>;
+  updateSettings(
+    mutator: (settings: LectioSettings) => void,
+    options?: UpdateSettingsOptions,
+  ): Promise<void>;
+}
+
+interface PendingDebouncedSave {
+  timerId: number;
+  commit: () => void;
 }
 
 /**
@@ -25,10 +39,42 @@ export interface LectioSettingsHost {
  */
 export class LectioSettingTab extends PluginSettingTab {
   private readonly host: LectioSettingsHost;
+  private readonly pendingSaves = new Map<string, PendingDebouncedSave>();
+  private pendingKeyInput = "";
 
   constructor(app: App, plugin: Plugin, host: LectioSettingsHost) {
     super(app, plugin);
     this.host = host;
+  }
+
+  override hide(): void {
+    this.flushPendingSaves();
+    this.pendingKeyInput = "";
+  }
+
+  private scheduleDebouncedSave(
+    key: string,
+    mutator: (draft: LectioSettings) => void,
+    options?: UpdateSettingsOptions,
+  ): void {
+    const existing = this.pendingSaves.get(key);
+    if (existing) {
+      window.clearTimeout(existing.timerId);
+    }
+    const commit = (): void => {
+      this.pendingSaves.delete(key);
+      void this.host.updateSettings(mutator, options);
+    };
+    const timerId = window.setTimeout(commit, TEXT_DEBOUNCE_MS);
+    this.pendingSaves.set(key, { timerId, commit });
+  }
+
+  private flushPendingSaves(): void {
+    for (const [key, pending] of Array.from(this.pendingSaves.entries())) {
+      window.clearTimeout(pending.timerId);
+      this.pendingSaves.delete(key);
+      pending.commit();
+    }
   }
 
   override display(): void {
@@ -52,9 +98,12 @@ export class LectioSettingTab extends PluginSettingTab {
         }
         dropdown.setValue(settings.defaultBackendId);
         dropdown.onChange(async (value) => {
-          await this.host.updateSettings((draft) => {
-            draft.defaultBackendId = value;
-          });
+          await this.host.updateSettings(
+            (draft) => {
+              draft.defaultBackendId = value;
+            },
+            { refreshModels: false },
+          );
         });
       });
 
@@ -65,10 +114,14 @@ export class LectioSettingTab extends PluginSettingTab {
         text
           .setPlaceholder(DEFAULT_CARDS_FOLDER)
           .setValue(settings.cardsFolder)
-          .onChange(async (value) => {
-            await this.host.updateSettings((draft) => {
-              draft.cardsFolder = value.trim() || DEFAULT_CARDS_FOLDER;
-            });
+          .onChange((value) => {
+            this.scheduleDebouncedSave(
+              "cardsFolder",
+              (draft) => {
+                draft.cardsFolder = value.trim() || DEFAULT_CARDS_FOLDER;
+              },
+              { refreshModels: false },
+            );
           });
       });
 
@@ -84,24 +137,34 @@ export class LectioSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("Auto-detect")
           .setValue(settings.cursor.cursorAgentRoot)
-          .onChange(async (value) => {
-            await this.host.updateSettings((draft) => {
-              draft.cursor.cursorAgentRoot = value.trim();
-            });
+          .onChange((value) => {
+            this.scheduleDebouncedSave(
+              "cursorAgentRoot",
+              (draft) => {
+                draft.cursor.cursorAgentRoot = value.trim();
+              },
+              { refreshModels: false },
+            );
           });
       });
 
     new Setting(containerEl)
       .setName("Fallback CLI path")
-      .setDesc("Optional agent / agent.cmd executable path used only if direct node.exe resolution fails.")
+      .setDesc(
+        "Optional agent / agent.cmd executable path used only if direct node.exe resolution fails.",
+      )
       .addText((text) => {
         text
           .setPlaceholder("agent")
           .setValue(settings.cursor.cliPath)
-          .onChange(async (value) => {
-            await this.host.updateSettings((draft) => {
-              draft.cursor.cliPath = value.trim();
-            });
+          .onChange((value) => {
+            this.scheduleDebouncedSave(
+              "cliPath",
+              (draft) => {
+                draft.cursor.cliPath = value.trim();
+              },
+              { refreshModels: false },
+            );
           });
       });
 
@@ -112,9 +175,12 @@ export class LectioSettingTab extends PluginSettingTab {
       )
       .addToggle((toggle) => {
         toggle.setValue(settings.cursor.useSystemProxy).onChange(async (value) => {
-          await this.host.updateSettings((draft) => {
-            draft.cursor.useSystemProxy = value;
-          });
+          await this.host.updateSettings(
+            (draft) => {
+              draft.cursor.useSystemProxy = value;
+            },
+            { refreshModels: false },
+          );
         });
       });
 
@@ -129,9 +195,13 @@ export class LectioSettingTab extends PluginSettingTab {
       .setDesc(ADD_DIR_DISCLOSURE_TEXT)
       .addToggle((toggle) => {
         toggle.setValue(settings.cursor.allowAddDir).onChange(async (value) => {
-          await this.host.updateSettings((draft) => {
-            draft.cursor.allowAddDir = value;
-          });
+          this.flushPendingSaves();
+          await this.host.updateSettings(
+            (draft) => {
+              draft.cursor.allowAddDir = value;
+            },
+            { refreshModels: false },
+          );
           this.display();
         });
       });
@@ -147,10 +217,14 @@ export class LectioSettingTab extends PluginSettingTab {
           textarea
             .setPlaceholder("D:\\workspace\\reference-docs")
             .setValue(settings.cursor.extraDirs.join("\n"))
-            .onChange(async (value) => {
-              await this.host.updateSettings((draft) => {
-                draft.cursor.extraDirs = parseMultilineList(value);
-              });
+            .onChange((value) => {
+              this.scheduleDebouncedSave(
+                "extraDirs",
+                (draft) => {
+                  draft.cursor.extraDirs = parseMultilineList(value);
+                },
+                { refreshModels: false },
+              );
             });
         });
     }
@@ -166,14 +240,18 @@ export class LectioSettingTab extends PluginSettingTab {
         dropdown.addOption("custom", "Custom");
         dropdown.setValue(settings.openai.preset);
         dropdown.onChange(async (value) => {
+          this.flushPendingSaves();
           const preset: OpenAIPreset = value === "custom" ? "custom" : "deepseek";
-          await this.host.updateSettings((draft) => {
-            draft.openai.preset = preset;
-            if (preset === "deepseek") {
-              draft.openai.baseUrl = DEEPSEEK_BASE_URL;
-              draft.openai.models = DEEPSEEK_DEFAULT_MODELS.map((model) => model.id);
-            }
-          });
+          await this.host.updateSettings(
+            (draft) => {
+              draft.openai.preset = preset;
+              if (preset === "deepseek") {
+                draft.openai.baseUrl = DEEPSEEK_BASE_URL;
+                draft.openai.models = DEEPSEEK_DEFAULT_MODELS.map((model) => model.id);
+              }
+            },
+            { refreshModels: true },
+          );
           this.display();
         });
       });
@@ -185,10 +263,14 @@ export class LectioSettingTab extends PluginSettingTab {
         text
           .setPlaceholder(DEEPSEEK_BASE_URL)
           .setValue(settings.openai.baseUrl)
-          .onChange(async (value) => {
-            await this.host.updateSettings((draft) => {
-              draft.openai.baseUrl = value.trim();
-            });
+          .onChange((value) => {
+            this.scheduleDebouncedSave(
+              "baseUrl",
+              (draft) => {
+                draft.openai.baseUrl = value.trim();
+              },
+              { refreshModels: false },
+            );
           });
       });
 
@@ -200,24 +282,30 @@ export class LectioSettingTab extends PluginSettingTab {
         textarea
           .setPlaceholder(DEEPSEEK_DEFAULT_MODELS.map((model) => model.id).join("\n"))
           .setValue(settings.openai.models.join("\n"))
-          .onChange(async (value) => {
-            await this.host.updateSettings((draft) => {
-              draft.openai.models = parseMultilineList(value);
-            });
+          .onChange((value) => {
+            this.scheduleDebouncedSave(
+              "models",
+              (draft) => {
+                draft.openai.models = parseMultilineList(value);
+              },
+              { refreshModels: true },
+            );
           });
       });
 
     const keyVm = getApiKeyViewModel(settings);
-    let pendingKeyInput = "";
     const commitApiKey = async (): Promise<void> => {
-      const trimmed = pendingKeyInput.trim();
+      const trimmed = this.pendingKeyInput.trim();
       if (trimmed.length === 0) {
         return;
       }
-      pendingKeyInput = "";
-      await this.host.updateSettings((draft) => {
-        draft.openai.apiKey = trimmed;
-      });
+      this.pendingKeyInput = "";
+      await this.host.updateSettings(
+        (draft) => {
+          draft.openai.apiKey = trimmed;
+        },
+        { refreshModels: false },
+      );
       this.display();
     };
 
@@ -231,10 +319,13 @@ export class LectioSettingTab extends PluginSettingTab {
         text.inputEl.autocomplete = "off";
         text.inputEl.spellcheck = false;
         text.setPlaceholder(keyVm.inputPlaceholder);
-        // Never populate raw secret into DOM value; keep blank until user enters a new key.
+        // Never populate raw saved secret into DOM value; keep blank unless user is mid-entry.
         text.setValue("");
+        if (this.pendingKeyInput.length > 0) {
+          text.inputEl.value = this.pendingKeyInput;
+        }
         text.onChange((value) => {
-          pendingKeyInput = value;
+          this.pendingKeyInput = value;
         });
         text.inputEl.addEventListener("keydown", (event) => {
           if (event.key === "Enter") {
@@ -258,10 +349,13 @@ export class LectioSettingTab extends PluginSettingTab {
           .setButtonText("Clear key")
           .setWarning()
           .onClick(async () => {
-            pendingKeyInput = "";
-            await this.host.updateSettings((draft) => {
-              draft.openai.apiKey = "";
-            });
+            this.pendingKeyInput = "";
+            await this.host.updateSettings(
+              (draft) => {
+                draft.openai.apiKey = "";
+              },
+              { refreshModels: false },
+            );
             this.display();
           });
       });

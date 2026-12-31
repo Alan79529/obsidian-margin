@@ -7,7 +7,15 @@ import {
   DEEPSEEK_DEFAULT_MODELS,
   DEFAULT_OPENAI_TIMEOUT_MS,
 } from "../src/backends/openai/OpenAICompatibleBackend";
-import type { TutorErrorCode, TutorStreamEvent } from "../src/core/types";
+import type {
+  BackendCapabilities,
+  TutorBackend,
+  TutorErrorCode,
+  TutorModel,
+  TutorRequest,
+  TutorRunHandle,
+  TutorStreamEvent,
+} from "../src/core/types";
 import {
   ADD_DIR_DISCLOSURE_TEXT,
   DEFAULT_CARDS_FOLDER,
@@ -22,6 +30,9 @@ import {
 } from "../src/storage/settings";
 import {
   ContextChipStore,
+  ConversationStore,
+  ModelDiscoveryController,
+  RunLifecycleController,
   ThrottledRenderer,
   applyStreamEventToTurn,
   cancelAssistantTurn,
@@ -622,7 +633,9 @@ describe("settings schema, masking, and disclosure", () => {
     expect(viewSrc).not.toContain('"cursor-cli"');
     expect(viewSrc).not.toContain('"openai-compatible"');
     expect(viewSrc).toContain("MarkdownRenderer.render(");
-    expect(viewSrc).toContain("handle.abort()");
+    expect(viewSrc).toContain("RunLifecycleController");
+    expect(viewSrc).toContain("ModelDiscoveryController");
+    expect(viewSrc).toContain("ConversationStore");
     expect(viewSrc).toContain('data-slot": "assistant-actions"');
 
     const settingsTabSrc = readFileSync(
@@ -633,5 +646,338 @@ describe("settings schema, masking, and disclosure", () => {
     expect(settingsTabSrc).toContain('text.inputEl.type = "password"');
     expect(settingsTabSrc).toContain('text.setValue("")');
     expect(settingsTabSrc).not.toContain("text.setValue(settings.openai.apiKey)");
+  });
+});
+
+function createStubCapabilities(
+  overrides: Partial<BackendCapabilities> = {},
+): BackendCapabilities {
+  return {
+    streaming: true,
+    reasoning: true,
+    sessionResume: false,
+    modelDiscovery: false,
+    localProcess: false,
+    addDir: false,
+    ...overrides,
+  };
+}
+
+function createStubRequest(overrides: Partial<TutorRequest> = {}): TutorRequest {
+  return {
+    runId: "run-1",
+    notePath: "CS/Locks.md",
+    noteBody: "Guard condition body",
+    mode: "plain",
+    userPrompt: "Explain this",
+    modelId: "model-a",
+    ...overrides,
+  };
+}
+
+describe("ConversationStore isolation and rename/delete migration", () => {
+  it("isolates history and sessionId across notes and backends", () => {
+    const store = new ConversationStore();
+    store.appendTurn("backend-local", "NoteA.md", "Q1", "A1");
+    store.setSessionId("backend-local", "NoteA.md", "chat-a");
+    store.appendTurn("backend-http", "NoteA.md", "Q2", "A2");
+
+    expect(store.getHistory("backend-local", "NoteA.md")).toEqual([
+      { role: "user", content: "Q1" },
+      { role: "assistant", content: "A1" },
+    ]);
+    expect(store.getHistory("backend-http", "NoteA.md")).toEqual([
+      { role: "user", content: "Q2" },
+      { role: "assistant", content: "A2" },
+    ]);
+    expect(store.getHistory("backend-http", "NoteB.md")).toEqual([]);
+    expect(store.getSessionId("backend-http", "NoteA.md")).toBeUndefined();
+    expect(store.getSessionId("backend-local", "NoteA.md")).toBe("chat-a");
+  });
+
+  it("omits request history when resuming an existing session and migrates/deletes keys", () => {
+    const store = new ConversationStore();
+    store.appendTurn("backend-local", "Old.md", "Q1", "A1");
+    store.setSessionId("backend-local", "Old.md", "chat-old");
+
+    expect(store.buildRequestHistory("backend-local", "Old.md", true)).toBeUndefined();
+    expect(store.buildRequestHistory("backend-local", "Old.md", false)).toEqual([
+      { role: "user", content: "Q1" },
+      { role: "assistant", content: "A1" },
+    ]);
+
+    store.handleNoteRename("Old.md", "New.md");
+    expect(store.getSessionId("backend-local", "Old.md")).toBeUndefined();
+    expect(store.getSessionId("backend-local", "New.md")).toBe("chat-old");
+    expect(store.getHistory("backend-local", "New.md")).toHaveLength(2);
+
+    store.handleNoteDelete("New.md");
+    expect(store.getSessionId("backend-local", "New.md")).toBeUndefined();
+    expect(store.getHistory("backend-local", "New.md")).toEqual([]);
+  });
+});
+
+describe("ModelDiscoveryController async backend-switch race protection", () => {
+  it("clears previous activeModelId immediately and discards stale listModels responses", async () => {
+    const controller = new ModelDiscoveryController();
+    let resolveSlowA!: (models: TutorModel[]) => void;
+
+    const backendA: TutorBackend = {
+      id: "backend-a",
+      displayName: "Backend A",
+      capabilities: createStubCapabilities({ modelDiscovery: true }),
+      listModels: () =>
+        new Promise<TutorModel[]>((resolve) => {
+          resolveSlowA = resolve;
+        }),
+      start: vi.fn(),
+    };
+
+    const backendB: TutorBackend = {
+      id: "backend-b",
+      displayName: "Backend B",
+      capabilities: createStubCapabilities(),
+      listModels: async () => [{ id: "b-model-1", label: "B1", backendId: "backend-b" }],
+      start: vi.fn(),
+    };
+
+    await controller.loadForBackend(backendB);
+    expect(controller.getState().activeModelId).toBe("b-model-1");
+
+    const slowLoad = controller.loadForBackend(backendA);
+    expect(controller.getState()).toMatchObject({
+      backendId: "backend-a",
+      activeModelId: "",
+      isLoading: true,
+    });
+
+    await controller.loadForBackend(backendB, "b-model-1");
+    expect(controller.getState()).toMatchObject({
+      backendId: "backend-b",
+      activeModelId: "b-model-1",
+      isLoading: false,
+    });
+
+    resolveSlowA([{ id: "a-stale", label: "Stale A", backendId: "backend-a" }]);
+    await slowLoad;
+
+    expect(controller.getState()).toMatchObject({
+      backendId: "backend-b",
+      activeModelId: "b-model-1",
+      isLoading: false,
+    });
+  });
+});
+
+describe("RunLifecycleController stop/abort/start/double-click races", () => {
+  it("aborts mid-stream, calls TutorRunHandle.abort(), and suppresses late tokens", async () => {
+    const controller = new RunLifecycleController();
+    const abortSpy = vi.fn(async () => undefined);
+    let pushEvent!: (event: TutorStreamEvent) => void;
+    let endStream!: () => void;
+
+    const events: AsyncIterable<TutorStreamEvent> = {
+      [Symbol.asyncIterator]() {
+        const queue: TutorStreamEvent[] = [];
+        let done = false;
+        let waiter: ((res: IteratorResult<TutorStreamEvent>) => void) | null = null;
+        pushEvent = (event) => {
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: event, done: false });
+          } else {
+            queue.push(event);
+          }
+        };
+        endStream = () => {
+          done = true;
+          if (waiter) {
+            const w = waiter;
+            waiter = null;
+            w({ value: undefined as never, done: true });
+          }
+        };
+        return {
+          next() {
+            if (queue.length > 0) {
+              return Promise.resolve({ value: queue.shift() as TutorStreamEvent, done: false });
+            }
+            if (done) {
+              return Promise.resolve({ value: undefined as never, done: true });
+            }
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const backend: TutorBackend = {
+      id: "stub",
+      displayName: "Stub",
+      capabilities: createStubCapabilities(),
+      listModels: async () => [],
+      start: vi.fn(async (): Promise<TutorRunHandle> => ({
+        runId: "run-stop",
+        events,
+        abort: abortSpy,
+      })),
+    };
+
+    const observedStates: Array<ReturnType<typeof createAssistantTurnState>> = [];
+    const textDeltas: string[] = [];
+    const runPromise = controller.startRun({
+      runId: "run-stop",
+      backend,
+      request: createStubRequest({ runId: "run-stop" }),
+      callbacks: {
+        onStateChange: (state) => observedStates.push(state),
+        onTextDelta: (text) => textDeltas.push(text),
+      },
+    });
+
+    const duplicate = await controller.startRun({
+      runId: "run-dup",
+      backend,
+      request: createStubRequest({ runId: "run-dup" }),
+      callbacks: { onStateChange: vi.fn() },
+    });
+    expect(duplicate).toBeNull();
+    expect(backend.start).toHaveBeenCalledTimes(1);
+
+    pushEvent({ type: "reasoning-delta", text: "step 1" });
+    pushEvent({ type: "text-delta", text: "hello" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await controller.abortActiveRun();
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(controller.isStreaming()).toBe(false);
+
+    pushEvent({ type: "text-delta", text: " LATE" });
+    pushEvent({ type: "done", sessionId: "late-session" });
+    endStream();
+
+    const finalState = await runPromise;
+    expect(finalState?.status).toBe("cancelled");
+    expect(finalState?.reasoningOpen).toBe(false);
+    expect(finalState?.text).toBe("hello");
+    expect(textDeltas).toEqual(["hello"]);
+    expect(observedStates[observedStates.length - 1]?.status).toBe("cancelled");
+  });
+
+  it("aborts cleanly when Stop is triggered while backend.start() is still pending", async () => {
+    const controller = new RunLifecycleController();
+    const abortSpy = vi.fn(async () => undefined);
+    let resolveStart!: (handle: TutorRunHandle) => void;
+
+    const backend: TutorBackend = {
+      id: "slow-start",
+      displayName: "Slow Start",
+      capabilities: createStubCapabilities(),
+      listModels: async () => [],
+      start: vi.fn(
+        () =>
+          new Promise<TutorRunHandle>((resolve) => {
+            resolveStart = resolve;
+          }),
+      ),
+    };
+
+    const runPromise = controller.startRun({
+      runId: "run-pending",
+      backend,
+      request: createStubRequest({ runId: "run-pending" }),
+      callbacks: { onStateChange: vi.fn() },
+    });
+
+    expect(controller.isStreaming()).toBe(true);
+    await controller.abortActiveRun();
+    expect(controller.isStreaming()).toBe(false);
+
+    resolveStart({
+      runId: "run-pending",
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "text-delta", text: "should never render" };
+        },
+      },
+      abort: abortSpy,
+    });
+
+    const finalState = await runPromise;
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(finalState?.status).toBe("cancelled");
+    expect(finalState?.text).toBe("");
+  });
+
+  it("formats backend.start() errors once without duplicating base copy and redacts secrets", async () => {
+    const controller = new RunLifecycleController();
+    const backend: TutorBackend = {
+      id: "fail-start",
+      displayName: "Fail",
+      capabilities: createStubCapabilities(),
+      listModels: async () => [],
+      start: vi.fn(async () => {
+        throw new Error(`Boom with ${plantedKey}\n    at crash (app.ts:10:2)`);
+      }),
+    };
+
+    let receivedErrorMessage = "";
+    const state = await controller.startRun({
+      runId: "run-err",
+      backend,
+      request: createStubRequest({ runId: "run-err" }),
+      extraSecrets: [plantedKey],
+      callbacks: {
+        onStateChange: vi.fn(),
+        onError: (errorState) => {
+          receivedErrorMessage = errorState.error?.message ?? "";
+        },
+      },
+    });
+
+    expect(state?.status).toBe("error");
+    expect(controller.isStreaming()).toBe(false);
+    expect(receivedErrorMessage).not.toContain(plantedKey);
+    expect(receivedErrorMessage).not.toContain("at crash");
+    const occurrences = receivedErrorMessage.split("The tutor run failed.").length - 1;
+    expect(occurrences).toBe(1);
+  });
+
+  it("aborts an in-flight run cleanly on dispose()", async () => {
+    const controller = new RunLifecycleController();
+    const abortSpy = vi.fn(async () => undefined);
+    const backend: TutorBackend = {
+      id: "dispose-test",
+      displayName: "Dispose",
+      capabilities: createStubCapabilities(),
+      listModels: async () => [],
+      start: vi.fn(async (): Promise<TutorRunHandle> => ({
+        runId: "run-dispose",
+        events: {
+          async *[Symbol.asyncIterator]() {
+            await new Promise<void>(() => {
+              // Hang until disposed
+            });
+          },
+        },
+        abort: abortSpy,
+      })),
+    };
+
+    void controller.startRun({
+      runId: "run-dispose",
+      backend,
+      request: createStubRequest({ runId: "run-dispose" }),
+      callbacks: { onStateChange: vi.fn() },
+    });
+
+    await Promise.resolve();
+    await controller.dispose();
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(controller.isStreaming()).toBe(false);
   });
 });

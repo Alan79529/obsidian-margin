@@ -3,7 +3,7 @@ import {
   DEEPSEEK_DEFAULT_MODELS,
   DEFAULT_OPENAI_TIMEOUT_MS,
 } from "../backends/openai/OpenAICompatibleBackend";
-import { maskApiKey as redactMaskApiKey } from "../backends/openai/redaction";
+import { maskSecret } from "../core/redaction";
 
 export type OpenAIPreset = "deepseek" | "custom";
 
@@ -153,11 +153,7 @@ function cloneDefaultSettings(): LectioSettings {
  * Mask an API key for UI display. Never returns the raw key or a key prefix.
  */
 export function maskApiKey(apiKey: string): string {
-  if (apiKey.trim().length === 0) {
-    return "";
-  }
-  const masked = redactMaskApiKey(apiKey);
-  return masked.length > 0 ? masked : "••••••••";
+  return maskSecret(apiKey);
 }
 
 /**

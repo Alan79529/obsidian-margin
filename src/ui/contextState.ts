@@ -1,5 +1,13 @@
-import type { TutorErrorCode, TutorStreamEvent } from "../core/types";
-import { redactSecrets } from "../backends/openai/redaction";
+import { redactSecrets } from "../core/redaction";
+import type {
+  TutorBackend,
+  TutorErrorCode,
+  TutorMessage,
+  TutorModel,
+  TutorRequest,
+  TutorRunHandle,
+  TutorStreamEvent,
+} from "../core/types";
 
 export interface SelectionRange {
   fromLine: number;
@@ -579,4 +587,386 @@ export function toggleTurnReasoning(state: AssistantTurnState): AssistantTurnSta
     reasoningOpen: !state.reasoningOpen,
     reasoningUserToggled: true,
   };
+}
+
+/**
+ * Isolates conversation history and session IDs per `(backendId, notePath)` key
+ * and migrates/deletes entries on note rename or deletion.
+ */
+export class ConversationStore {
+  private readonly historyByKey = new Map<string, TutorMessage[]>();
+  private readonly sessionIdByKey = new Map<string, string>();
+
+  private static makeKey(backendId: string, notePath: string): string {
+    return `${backendId}::${notePath}`;
+  }
+
+  getHistory(backendId: string, notePath: string): TutorMessage[] {
+    const entries = this.historyByKey.get(ConversationStore.makeKey(backendId, notePath));
+    return entries ? entries.map((message) => ({ ...message })) : [];
+  }
+
+  appendTurn(
+    backendId: string,
+    notePath: string,
+    userPrompt: string,
+    assistantText: string,
+  ): void {
+    const key = ConversationStore.makeKey(backendId, notePath);
+    const existing = this.historyByKey.get(key) ?? [];
+    existing.push(
+      { role: "user", content: userPrompt },
+      { role: "assistant", content: assistantText },
+    );
+    this.historyByKey.set(key, existing);
+  }
+
+  getSessionId(backendId: string, notePath: string): string | undefined {
+    if (notePath.length === 0) {
+      return undefined;
+    }
+    return this.sessionIdByKey.get(ConversationStore.makeKey(backendId, notePath));
+  }
+
+  setSessionId(backendId: string, notePath: string, sessionId: string): void {
+    if (notePath.length === 0 || sessionId.trim().length === 0) {
+      return;
+    }
+    this.sessionIdByKey.set(ConversationStore.makeKey(backendId, notePath), sessionId.trim());
+  }
+
+  buildRequestHistory(
+    backendId: string,
+    notePath: string,
+    hasResumedSession: boolean,
+  ): TutorMessage[] | undefined {
+    if (hasResumedSession) {
+      return undefined;
+    }
+    const history = this.getHistory(backendId, notePath);
+    return history.length > 0 ? history : undefined;
+  }
+
+  clear(backendId: string, notePath: string): void {
+    const key = ConversationStore.makeKey(backendId, notePath);
+    this.historyByKey.delete(key);
+    this.sessionIdByKey.delete(key);
+  }
+
+  handleNoteRename(oldPath: string, newPath: string): void {
+    if (oldPath.length === 0 || newPath.length === 0 || oldPath === newPath) {
+      return;
+    }
+    const suffix = `::${oldPath}`;
+    for (const [key, value] of Array.from(this.historyByKey.entries())) {
+      if (key.endsWith(suffix)) {
+        const backendId = key.slice(0, key.length - suffix.length);
+        this.historyByKey.delete(key);
+        this.historyByKey.set(ConversationStore.makeKey(backendId, newPath), value);
+      }
+    }
+    for (const [key, value] of Array.from(this.sessionIdByKey.entries())) {
+      if (key.endsWith(suffix)) {
+        const backendId = key.slice(0, key.length - suffix.length);
+        this.sessionIdByKey.delete(key);
+        this.sessionIdByKey.set(ConversationStore.makeKey(backendId, newPath), value);
+      }
+    }
+  }
+
+  handleNoteDelete(deletedPath: string): void {
+    if (deletedPath.length === 0) {
+      return;
+    }
+    const suffix = `::${deletedPath}`;
+    for (const key of Array.from(this.historyByKey.keys())) {
+      if (key.endsWith(suffix)) {
+        this.historyByKey.delete(key);
+      }
+    }
+    for (const key of Array.from(this.sessionIdByKey.keys())) {
+      if (key.endsWith(suffix)) {
+        this.sessionIdByKey.delete(key);
+      }
+    }
+  }
+}
+
+export interface ModelDiscoveryState {
+  backendId: string;
+  models: TutorModel[];
+  activeModelId: string;
+  isLoading: boolean;
+  errorMessage: string | null;
+}
+
+/**
+ * Pure async model-discovery coordinator preventing stale backend-switch races.
+ */
+export class ModelDiscoveryController {
+  private state: ModelDiscoveryState = {
+    backendId: "",
+    models: [],
+    activeModelId: "",
+    isLoading: false,
+    errorMessage: null,
+  };
+  private loadSeq = 0;
+  private disposed = false;
+
+  getState(): ModelDiscoveryState {
+    return {
+      ...this.state,
+      models: this.state.models.map((model) => ({ ...model })),
+    };
+  }
+
+  selectModel(modelId: string): void {
+    this.state = {
+      ...this.state,
+      activeModelId: modelId,
+    };
+  }
+
+  async loadForBackend(
+    backend: TutorBackend | undefined,
+    savedModelId?: string,
+    onStateChange?: (state: ModelDiscoveryState) => void,
+  ): Promise<ModelDiscoveryState> {
+    const seq = ++this.loadSeq;
+
+    if (!backend) {
+      this.state = {
+        backendId: "",
+        models: [],
+        activeModelId: "",
+        isLoading: false,
+        errorMessage: "No backend available",
+      };
+      const snapshot = this.getState();
+      onStateChange?.(snapshot);
+      return snapshot;
+    }
+
+    // Immediately clear previous backend's activeModelId so it can never leak into a new backend.
+    this.state = {
+      backendId: backend.id,
+      models: [],
+      activeModelId: "",
+      isLoading: true,
+      errorMessage: null,
+    };
+    onStateChange?.(this.getState());
+
+    try {
+      const models = await backend.listModels();
+      if (this.disposed || seq !== this.loadSeq) {
+        return this.getState();
+      }
+      const matchedSaved =
+        savedModelId && models.some((model) => model.id === savedModelId)
+          ? savedModelId
+          : undefined;
+      this.state = {
+        backendId: backend.id,
+        models: models.map((model) => ({ ...model })),
+        activeModelId: matchedSaved ?? models[0]?.id ?? "",
+        isLoading: false,
+        errorMessage: null,
+      };
+      const snapshot = this.getState();
+      onStateChange?.(snapshot);
+      return snapshot;
+    } catch {
+      if (this.disposed || seq !== this.loadSeq) {
+        return this.getState();
+      }
+      const trimmedSaved = savedModelId?.trim() ?? "";
+      this.state = {
+        backendId: backend.id,
+        models: [],
+        activeModelId: trimmedSaved,
+        isLoading: false,
+        errorMessage: trimmedSaved.length > 0 ? null : "Default model (unavailable)",
+      };
+      const snapshot = this.getState();
+      onStateChange?.(snapshot);
+      return snapshot;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.loadSeq += 1;
+  }
+}
+
+export interface RunExecutionCallbacks {
+  onStateChange: (state: AssistantTurnState) => void;
+  onTextDelta?: (fullText: string) => void;
+  onDone?: (state: AssistantTurnState) => Promise<void> | void;
+  onError?: (state: AssistantTurnState) => Promise<void> | void;
+}
+
+export interface RunStartParams {
+  runId: string;
+  backend: TutorBackend;
+  request: TutorRequest;
+  extraSecrets?: readonly string[];
+  callbacks: RunExecutionCallbacks;
+}
+
+interface InternalActiveRun {
+  runId: string;
+  token: number;
+  handle: TutorRunHandle | null;
+  state: AssistantTurnState;
+  callbacks: RunExecutionCallbacks;
+  aborted: boolean;
+}
+
+/**
+ * Pure concurrent run-lifecycle controller enforcing single active run,
+ * abort-during-start safety, late-token suppression, and clean disposal.
+ */
+export class RunLifecycleController {
+  private activeRun: InternalActiveRun | null = null;
+  private tokenCounter = 0;
+  private disposed = false;
+
+  isStreaming(): boolean {
+    return this.activeRun !== null;
+  }
+
+  getActiveRunId(): string | null {
+    return this.activeRun?.runId ?? null;
+  }
+
+  async startRun(params: RunStartParams): Promise<AssistantTurnState | null> {
+    if (this.disposed || this.activeRun !== null) {
+      return null;
+    }
+
+    const token = ++this.tokenCounter;
+    const currentRun: InternalActiveRun = {
+      runId: params.runId,
+      token,
+      handle: null,
+      state: createAssistantTurnState(params.runId),
+      callbacks: params.callbacks,
+      aborted: false,
+    };
+    this.activeRun = currentRun;
+    params.callbacks.onStateChange(currentRun.state);
+
+    let handle: TutorRunHandle;
+    try {
+      handle = await params.backend.start(params.request);
+    } catch (error) {
+      if (!this.disposed && !currentRun.aborted && this.activeRun?.token === token) {
+        const raw = error instanceof Error ? error.message : String(error);
+        currentRun.state = applyStreamEventToTurn(
+          currentRun.state,
+          { type: "error", code: "unknown", message: raw },
+          params.extraSecrets,
+        );
+        params.callbacks.onStateChange(currentRun.state);
+        await params.callbacks.onError?.(currentRun.state);
+      }
+      if (this.activeRun?.token === token) {
+        this.activeRun = null;
+      }
+      return currentRun.state;
+    }
+
+    currentRun.handle = handle;
+
+    if (this.disposed || currentRun.aborted || this.activeRun?.token !== token) {
+      try {
+        await handle.abort();
+      } catch {
+        // Best-effort abort when cancelled while backend.start() was still in-flight.
+      }
+      return currentRun.state;
+    }
+
+    try {
+      for await (const event of handle.events) {
+        if (this.disposed || currentRun.aborted || this.activeRun?.token !== token) {
+          break;
+        }
+
+        currentRun.state = applyStreamEventToTurn(
+          currentRun.state,
+          event,
+          params.extraSecrets,
+        );
+        params.callbacks.onStateChange(currentRun.state);
+
+        if (event.type === "text-delta") {
+          params.callbacks.onTextDelta?.(currentRun.state.text);
+        } else if (event.type === "done") {
+          await params.callbacks.onDone?.(currentRun.state);
+        } else if (event.type === "error") {
+          await params.callbacks.onError?.(currentRun.state);
+        }
+      }
+
+      if (
+        !this.disposed &&
+        !currentRun.aborted &&
+        this.activeRun?.token === token &&
+        currentRun.state.status === "streaming"
+      ) {
+        currentRun.state = applyStreamEventToTurn(
+          currentRun.state,
+          { type: "done" },
+          params.extraSecrets,
+        );
+        params.callbacks.onStateChange(currentRun.state);
+        await params.callbacks.onDone?.(currentRun.state);
+      }
+    } catch (error) {
+      if (!this.disposed && !currentRun.aborted && this.activeRun?.token === token) {
+        const raw = error instanceof Error ? error.message : String(error);
+        currentRun.state = applyStreamEventToTurn(
+          currentRun.state,
+          { type: "error", code: "unknown", message: raw },
+          params.extraSecrets,
+        );
+        params.callbacks.onStateChange(currentRun.state);
+        await params.callbacks.onError?.(currentRun.state);
+      }
+    } finally {
+      if (this.activeRun?.token === token) {
+        this.activeRun = null;
+      }
+    }
+
+    return currentRun.state;
+  }
+
+  async abortActiveRun(): Promise<void> {
+    const run = this.activeRun;
+    if (!run) {
+      return;
+    }
+    run.aborted = true;
+    this.activeRun = null;
+    run.state = cancelAssistantTurn(run.state);
+    run.callbacks.onStateChange(run.state);
+
+    if (run.handle) {
+      try {
+        await run.handle.abort();
+      } catch {
+        // Best-effort abort; controller state is already idle.
+      }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.abortActiveRun();
+  }
 }

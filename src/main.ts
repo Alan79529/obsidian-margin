@@ -13,7 +13,11 @@ import {
   serializeSettings,
 } from "./storage/settings";
 import { LectioView, type LectioViewHost, VIEW_TYPE_LECTIO } from "./ui/LectioView";
-import { LectioSettingTab, type LectioSettingsHost } from "./ui/SettingsTab";
+import {
+  LectioSettingTab,
+  type LectioSettingsHost,
+  type UpdateSettingsOptions,
+} from "./ui/SettingsTab";
 import { ContextChipStore, type SelectionRange } from "./ui/contextState";
 
 /**
@@ -23,6 +27,7 @@ export default class LectioPlugin extends Plugin {
   private lectioSettings: LectioSettings = mergeSettings(DEFAULT_SETTINGS);
   private readonly contextStore = new ContextChipStore();
   private readonly registry: DefaultBackendRegistry;
+  private settingsSaveChain: Promise<void> = Promise.resolve();
 
   constructor(...args: ConstructorParameters<typeof Plugin>) {
     super(...args);
@@ -39,15 +44,18 @@ export default class LectioPlugin extends Plugin {
 
   override async onload(): Promise<void> {
     this.lectioSettings = mergeSettings(await this.loadData());
-    this.syncBackends();
 
-    // Sweep stale .tmp/*.md context files on plugin load.
+    // Await stale .tmp/*.md sweep before registering views/commands so it never races with a new run.
     const vaultRoot = this.getVaultRoot();
     if (vaultRoot) {
-      void sweepStaleTmpFiles(getLectioTmpDir(vaultRoot)).catch(() => {
+      try {
+        await sweepStaleTmpFiles(getLectioTmpDir(vaultRoot));
+      } catch {
         // Non-fatal startup sweep.
-      });
+      }
     }
+
+    this.syncBackends();
 
     const viewHost: LectioViewHost = {
       registry: this.registry,
@@ -57,16 +65,19 @@ export default class LectioPlugin extends Plugin {
       getExtraDirs: (backend) => this.resolveExtraDirsForBackend(backend),
       readNoteBody: (notePath) => this.readNoteBody(notePath),
       rememberModel: async (backendId, modelId) => {
-        await this.updateSettings((draft) => {
-          draft.selectedModelByBackend[backendId] = modelId;
-        });
+        await this.updateSettings(
+          (draft) => {
+            draft.selectedModelByBackend[backendId] = modelId;
+          },
+          { refreshModels: false },
+        );
       },
     };
 
     const settingsHost: LectioSettingsHost = {
       registry: this.registry,
       getSettings: () => this.lectioSettings,
-      updateSettings: (mutator) => this.updateSettings(mutator),
+      updateSettings: (mutator, options) => this.updateSettings(mutator, options),
     };
 
     this.registerView(VIEW_TYPE_LECTIO, (leaf) => new LectioView(leaf, viewHost));
@@ -109,7 +120,7 @@ export default class LectioPlugin extends Plugin {
 
     this.addSettingTab(new LectioSettingTab(this.app, this, settingsHost));
 
-    // Track active note & selection while preserving snapshots when editor loses focus.
+    // Track active Markdown note & selection while preserving snapshots when editor loses focus.
     this.registerEvent(
       this.app.workspace.on("active-leaf-change", (leaf) => {
         this.captureFromLeaf(leaf, false);
@@ -118,7 +129,7 @@ export default class LectioPlugin extends Plugin {
 
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
-        if (file) {
+        if (file && file.extension === "md") {
           this.contextStore.captureNote(file.path, file.basename);
         }
       }),
@@ -134,8 +145,11 @@ export default class LectioPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-        if (file instanceof TFile) {
+        if (file instanceof TFile && file.extension === "md") {
           this.contextStore.handleNoteRename(oldPath, file.path, file.basename);
+          for (const view of this.getOpenLectioViews()) {
+            view.handleNoteRename(oldPath, file.path);
+          }
         }
       }),
     );
@@ -143,6 +157,9 @@ export default class LectioPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("delete", (file: TAbstractFile) => {
         this.contextStore.handleNoteDelete(file.path);
+        for (const view of this.getOpenLectioViews()) {
+          view.handleNoteDelete(file.path);
+        }
       }),
     );
 
@@ -177,14 +194,19 @@ export default class LectioPlugin extends Plugin {
     const vaultRoot = this.getVaultRoot();
     const extraSecrets = () => getConfiguredSecrets(this.lectioSettings);
 
-    const cursorBackend = new CursorCliBackend({
-      vaultRoot: vaultRoot || process.cwd(),
-      cursorAgentRoot: this.lectioSettings.cursor.cursorAgentRoot || undefined,
-      cliPath: this.lectioSettings.cursor.cliPath || undefined,
-      useSystemProxy: this.lectioSettings.cursor.useSystemProxy,
-      allowAddDir: this.lectioSettings.cursor.allowAddDir,
-      extraSecrets,
-    });
+    // Only register CursorCliBackend when a real filesystem vault root exists so `.tmp/`
+    // never escapes `<vault>/.obsidian/plugins/lectio/.tmp/`.
+    if (vaultRoot.length > 0) {
+      const cursorBackend = new CursorCliBackend({
+        vaultRoot,
+        cursorAgentRoot: this.lectioSettings.cursor.cursorAgentRoot || undefined,
+        cliPath: this.lectioSettings.cursor.cliPath || undefined,
+        useSystemProxy: this.lectioSettings.cursor.useSystemProxy,
+        allowAddDir: this.lectioSettings.cursor.allowAddDir,
+        extraSecrets,
+      });
+      this.registry.register(cursorBackend);
+    }
 
     const openaiBackend = new OpenAICompatibleBackend({
       apiKey: () => this.lectioSettings.openai.apiKey,
@@ -198,7 +220,6 @@ export default class LectioPlugin extends Plugin {
           : "OpenAI-Compatible (Custom)",
     });
 
-    this.registry.register(cursorBackend);
     this.registry.register(openaiBackend);
   }
 
@@ -209,21 +230,34 @@ export default class LectioPlugin extends Plugin {
     return this.lectioSettings.cursor.extraDirs.slice();
   }
 
-  private async updateSettings(mutator: (draft: LectioSettings) => void): Promise<void> {
+  private async updateSettings(
+    mutator: (draft: LectioSettings) => void,
+    options?: UpdateSettingsOptions,
+  ): Promise<void> {
+    // Apply synchronously in-memory so rapid edits compose cleanly without lost updates.
     const draft = serializeSettings(this.lectioSettings);
     mutator(draft);
     this.lectioSettings = mergeSettings(draft);
-    await this.saveData(serializeSettings(this.lectioSettings));
+    const snapshotToPersist = serializeSettings(this.lectioSettings);
     this.syncBackends();
 
+    // Serialize `saveData` writes so concurrent callers cannot overwrite newer settings.
+    const saveTask = this.settingsSaveChain
+      .catch(() => {
+        // Keep queue alive after a transient write error.
+      })
+      .then(() => this.saveData(snapshotToPersist));
+    this.settingsSaveChain = saveTask;
+    await saveTask;
+
     for (const view of this.getOpenLectioViews()) {
-      await view.onSettingsUpdated();
+      await view.onSettingsUpdated({ refreshModels: options?.refreshModels === true });
     }
   }
 
   private async readNoteBody(notePath: string): Promise<string> {
     const file = this.app.vault.getAbstractFileByPath(notePath);
-    if (file instanceof TFile) {
+    if (file instanceof TFile && file.extension === "md") {
       return this.app.vault.cachedRead(file);
     }
     return "";
@@ -248,7 +282,7 @@ export default class LectioPlugin extends Plugin {
     clearSelectionWhenEmpty: boolean,
   ): void {
     const file = view.file;
-    if (!file) {
+    if (!file || file.extension !== "md") {
       return;
     }
     const editor = view.editor;
@@ -300,7 +334,7 @@ export default class LectioPlugin extends Plugin {
   }
 
   private async openAndTriggerMode(modeId: LearningModeId): Promise<void> {
-    // Capture current Markdown view context BEFORE revealing the sidebar leaf!
+    // Capture current Markdown view context BEFORE revealing the sidebar leaf.
     const activeMarkdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (activeMarkdownView) {
       this.captureFromMarkdownView(activeMarkdownView, false);
