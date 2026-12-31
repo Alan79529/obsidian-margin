@@ -139,6 +139,9 @@ function assertArgvInvariants(argv: readonly string[], allowAddDir: boolean): vo
   }
 
   const tokensToCheck = argv.slice(0, -1);
+  if (!tokensToCheck.includes("--trust")) {
+    throw new Error("Cursor CLI argv must include --trust for headless --print runs");
+  }
   for (const token of tokensToCheck) {
     const flag = normalizedFlag(token);
     if (flag === "--force" || flag === "-f" || flag === "--yolo" || flag === "--sandbox" || flag.startsWith("--sandbox=")) {
@@ -164,7 +167,7 @@ function assertArgvInvariants(argv: readonly string[], allowAddDir: boolean): vo
  * Build Cursor CLI argv for a read-only streaming ask run.
  */
 export function buildCursorArgv(options: BuildCursorArgvOptions): string[] {
-  const argv: string[] = ["--mode", "ask", "--print", "--output-format", "stream-json", "--stream-partial-output"];
+  const argv: string[] = ["--mode", "ask", "--print", "--output-format", "stream-json", "--stream-partial-output", "--trust"];
 
   const modelId = options.modelId?.trim();
   if (modelId) {

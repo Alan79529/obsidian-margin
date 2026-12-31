@@ -36,7 +36,7 @@ Direct `node.exe` launch is the default because the `agent.cmd` â†’ PowerShell â
 | Resolver accepts both `YYYY.MM.DD-commit` and `YYYY.MM.DD-HH-MM-SS-commit` directory names | **unit**: mixed fixture dirs; newer timestamped name wins when dates tie on the date key used by the launcher |
 | `NODE_COMPILE_CACHE=%LOCALAPPDATA%\cursor-compile-cache` set on direct launch | **unit**: spawned env contains that cache path when unset by the parent |
 | Fallback to configured `agent` / `agent.cmd` only when direct resolution fails | **unit**: missing `node.exe` or `index.js` selects fallback; success path never calls fallback |
-| Abort on Windows fallback path runs `taskkill /PID <pid> /T /F` | **unit**: mocked abort asserts process-tree kill args; direct `node.exe` path still tears down the child |
+| Abort on Windows runs `taskkill /PID <pid> /T /F` before `child.kill()` on both direct and fallback paths so `worker-server` and shell descendants terminate atomically | **unit**: mocked abort asserts process-tree kill order (`taskkill` before `kill`) on direct and fallback paths |
 | Default proxy hygiene: clear `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`; set `NO_PROXY=127.0.0.1,localhost,::1` | **unit**: env builder with `useSystemProxy: false` |
 | Opt-in `useSystemProxy` sets `CURSOR_USE_PROXY=1` and preserves proxy env vars | **unit**: env builder with `useSystemProxy: true` |
 | CLI prompt is a short single-line argument (Windows 8191-char limit) | **unit**: argv prompt contains no newlines and stays under a fixed budget; note body lives only in the `.tmp/` file |
@@ -49,6 +49,7 @@ Parsers are pure and incremental. Live CLI or HTTP output may be captured into R
 | Rule | Automated check |
 | :--- | :--- |
 | Cursor CLI streaming uses `--print --output-format stream-json --stream-partial-output` | **unit**: argv builder snapshot |
+| Headless `--print` always passes `--trust` paired with `--mode ask` so new vaults do not fail on interactive Workspace Trust prompts | **unit**: `buildCursorArgv()` and mocked spawn unit tests |
 | `stream-json` NDJSON parser is a pure incremental state machine | **contract**: Replay Fixtures of real CLI stdout, including split chunks and trailing partial lines |
 | Partial assistant text maps to `text-delta`; reasoning maps to `reasoning-delta` | **contract**: fixture events compared to expected `TutorStreamEvent[]` |
 | OpenAI-compatible / DeepSeek SSE parser is pure and incremental | **contract**: Replay Fixtures for `data:` chunks, `[DONE]`, and split TCP frames |

@@ -262,7 +262,7 @@ export class CursorNdjsonParser {
     const blocks = contentBlocks(obj.message);
     const text = extractTextFromBlocks(blocks);
     const reasoning = extractReasoningFromBlocks(blocks);
-    const isPartial = obj.timestamp_ms !== undefined;
+    const isPartial = obj.timestamp_ms !== undefined && obj.model_call_id === undefined;
     const events: TutorStreamEvent[] = [];
 
     if (isPartial) {

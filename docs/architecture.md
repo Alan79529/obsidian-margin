@@ -154,7 +154,7 @@ Direct launch avoids the `cmd.exe → powershell.exe → node.exe` orphan trap a
 Always include, in this order of authority:
 
 - Hardcoded `['--mode', 'ask']` (P0). `--print` without ask has write + shell tools.
-- `--print --output-format stream-json --stream-partial-output`
+- `--print --output-format stream-json --stream-partial-output --trust` — `--trust` avoids the interactive Workspace Trust prompt on new vaults; `--mode ask` keeps the run strictly read-only.
 - `--resume <chatId>` when a `SessionRecord` exists for the note path
 - `--add-dir <path>` only when the opt-in setting is enabled
 - A short single-line prompt that references the `.tmp/<runId>.md` file
@@ -185,7 +185,7 @@ First turn on a note: run `create-chat` (or capture the chat id from stream init
 
 ### Abort and proxy
 
-`abort()` signals the child. Direct `node.exe`: kill the child; if it does not exit, Windows `taskkill /PID <pid> /T /F`. Fallback wrapper: always `taskkill /T /F` so `cmd`/`powershell` orphans die. Parser enters `cancelled` and drops late tokens.
+`abort()` terminates the child tree. On Windows, both direct `node.exe` (which spawns an internal `worker-server` child) and fallback wrapper paths execute `taskkill /PID <pid> /T /F` before `child.kill()` so the entire process tree is reaped atomically. Parser enters `cancelled` and drops late tokens.
 
 Proxy default: delete `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`; set `NO_PROXY=127.0.0.1,localhost,::1`. Opt-in `useSystemProxy`: set `CURSOR_USE_PROXY=1` and leave proxy env vars intact.
 
