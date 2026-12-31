@@ -850,3 +850,192 @@
 .lectio-accent {
   color: var(--interactive-accent);
 }
+
+/* ── Inline Card Distillation Preview ───────────────────────────────────────── */
+
+.lectio-distill-container {
+  margin-top: var(--size-2-2);
+}
+
+.lectio-distill-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-2-3);
+  padding: var(--size-4-2) var(--size-4-3);
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+}
+
+.lectio-distill-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-2-2);
+}
+
+.lectio-distill-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--size-2-2);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+}
+
+.lectio-distill-count {
+  padding: 1px var(--size-2-2);
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-normal);
+}
+
+.lectio-distill-loading,
+.lectio-distill-message-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-2-2);
+}
+
+.lectio-distill-message {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.lectio-distill-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-2-2);
+}
+
+.lectio-distill-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-2-2);
+  padding: var(--size-2-3);
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.lectio-distill-card.is-unchecked {
+  opacity: 0.55;
+}
+
+.lectio-distill-card-header {
+  display: flex;
+  align-items: center;
+  gap: var(--size-2-2);
+}
+
+.lectio-distill-checkbox {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--interactive-accent);
+  cursor: pointer;
+}
+
+.lectio-distill-title-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 var(--size-2-2);
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-modifier-form-field);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+}
+
+.lectio-distill-title-input:focus {
+  outline: none;
+  border-color: var(--background-modifier-border-focus);
+}
+
+.lectio-distill-body-input {
+  width: 100%;
+  min-height: 74px;
+  padding: var(--size-2-2);
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-modifier-form-field);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.lectio-distill-body-input:focus {
+  outline: none;
+  border-color: var(--background-modifier-border-focus);
+}
+
+.lectio-distill-inline-error {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-error);
+  word-break: break-word;
+}
+
+.lectio-distill-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-2-2);
+  flex-wrap: wrap;
+}
+
+.lectio-distill-folder-hint {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  font-family: var(--font-monospace);
+}
+
+.lectio-distill-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--size-2-2);
+}
+
+.lectio-distill-save-btn {
+  height: 26px;
+  padding: 0 var(--size-4-2);
+}
+
+.lectio-distill-saved-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-2-1);
+}
+
+.lectio-distill-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--size-2-2);
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  color: var(--link-color);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lectio-distill-link:hover {
+  background-color: var(--background-modifier-hover);
+  color: var(--link-color-hover);
+}
+
+.lectio-subtle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

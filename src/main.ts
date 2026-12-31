@@ -3,7 +3,13 @@ import { CursorCliBackend } from "./backends/cursor/CursorCliBackend";
 import { getLectioTmpDir, sweepStaleTmpFiles } from "./backends/cursor/tmpContext";
 import { OpenAICompatibleBackend } from "./backends/openai/OpenAICompatibleBackend";
 import { DefaultBackendRegistry } from "./core/registry";
-import type { LearningModeId, TutorBackend } from "./core/types";
+import type { DistilledCard, LearningModeId, TutorBackend } from "./core/types";
+import {
+  type CardVaultAdapter,
+  type WrittenCardResult,
+  writeDistilledCards,
+} from "./storage/cards";
+import { SessionStore } from "./storage/sessions";
 import {
   DEFAULT_SETTINGS,
   type LectioSettings,
@@ -25,9 +31,10 @@ import { ContextChipStore, type SelectionRange } from "./ui/contextState";
  */
 export default class LectioPlugin extends Plugin {
   private lectioSettings: LectioSettings = mergeSettings(DEFAULT_SETTINGS);
+  private sessionStore: SessionStore = new SessionStore();
   private readonly contextStore = new ContextChipStore();
   private readonly registry: DefaultBackendRegistry;
-  private settingsSaveChain: Promise<void> = Promise.resolve();
+  private dataSaveChain: Promise<void> = Promise.resolve();
 
   constructor(...args: ConstructorParameters<typeof Plugin>) {
     super(...args);
@@ -43,7 +50,13 @@ export default class LectioPlugin extends Plugin {
   }
 
   override async onload(): Promise<void> {
-    this.lectioSettings = mergeSettings(await this.loadData());
+    const rawData: unknown = await this.loadData();
+    this.lectioSettings = mergeSettings(rawData);
+    const rawSessions =
+      rawData !== null && typeof rawData === "object" && !Array.isArray(rawData)
+        ? (rawData as Record<string, unknown>).sessions
+        : undefined;
+    this.sessionStore = SessionStore.fromJSON(rawSessions);
 
     // Await stale .tmp/*.md sweep before registering views/commands so it never races with a new run.
     const vaultRoot = this.getVaultRoot();
@@ -60,6 +73,7 @@ export default class LectioPlugin extends Plugin {
     const viewHost: LectioViewHost = {
       registry: this.registry,
       contextStore: this.contextStore,
+      sessionStore: this.sessionStore,
       getSettings: () => this.lectioSettings,
       getConfiguredSecrets: () => getConfiguredSecrets(this.lectioSettings),
       getExtraDirs: (backend) => this.resolveExtraDirsForBackend(backend),
@@ -72,6 +86,9 @@ export default class LectioPlugin extends Plugin {
           { refreshModels: false },
         );
       },
+      persistSessions: () => this.persistPluginData(),
+      writeDistilledCards: (cards) => this.saveDistilledCards(cards),
+      openVaultFile: (vaultPath) => this.openVaultFile(vaultPath),
     };
 
     const settingsHost: LectioSettingsHost = {
@@ -145,18 +162,47 @@ export default class LectioPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-        if (file instanceof TFile && file.extension === "md") {
+        const isMarkdownFile = file instanceof TFile && file.extension === "md";
+        const isFolder = !(file instanceof TFile);
+        if (!isMarkdownFile && !isFolder) {
+          return;
+        }
+        if (isMarkdownFile) {
           this.contextStore.handleNoteRename(oldPath, file.path, file.basename);
-          for (const view of this.getOpenLectioViews()) {
-            view.handleNoteRename(oldPath, file.path);
+        } else {
+          const snap = this.contextStore.getSnapshot();
+          const oldPrefix = `${oldPath}/`;
+          if (snap.notePath && snap.notePath.startsWith(oldPrefix)) {
+            const migratedPath = `${file.path}/${snap.notePath.slice(oldPrefix.length)}`;
+            this.contextStore.handleNoteRename(snap.notePath, migratedPath);
           }
+        }
+        if (this.sessionStore.migrateRename(oldPath, file.path)) {
+          void this.persistPluginData().catch(() => {
+            // Non-fatal background session persistence error.
+          });
+        }
+        for (const view of this.getOpenLectioViews()) {
+          view.handleNoteRename(oldPath, file.path);
         }
       }),
     );
 
     this.registerEvent(
       this.app.vault.on("delete", (file: TAbstractFile) => {
-        this.contextStore.handleNoteDelete(file.path);
+        const snap = this.contextStore.getSnapshot();
+        const deletedPrefix = `${file.path}/`;
+        if (
+          snap.notePath === file.path ||
+          (snap.notePath && snap.notePath.startsWith(deletedPrefix))
+        ) {
+          this.contextStore.handleNoteDelete(snap.notePath);
+        }
+        if (this.sessionStore.deleteNote(file.path)) {
+          void this.persistPluginData().catch(() => {
+            // Non-fatal background session persistence error.
+          });
+        }
         for (const view of this.getOpenLectioViews()) {
           view.handleNoteDelete(file.path);
         }
@@ -230,6 +276,52 @@ export default class LectioPlugin extends Plugin {
     return this.lectioSettings.cursor.extraDirs.slice();
   }
 
+  private persistPluginData(): Promise<void> {
+    // Snapshot both settings and sessions atomically so concurrent callers never clobber data.json.
+    const payload = {
+      ...serializeSettings(this.lectioSettings),
+      sessions: this.sessionStore.toJSON(),
+    };
+    const saveTask = this.dataSaveChain
+      .catch(() => {
+        // Keep queue alive after a transient write error.
+      })
+      .then(() => this.saveData(payload));
+    this.dataSaveChain = saveTask;
+    return saveTask;
+  }
+
+  private async saveDistilledCards(cards: readonly DistilledCard[]): Promise<WrittenCardResult[]> {
+    const adapter: CardVaultAdapter = {
+      exists: async (vaultPath: string) => {
+        if (this.app.vault.getAbstractFileByPath(vaultPath) !== null) {
+          return true;
+        }
+        return this.app.vault.adapter.exists(vaultPath);
+      },
+      createFolder: async (vaultPath: string) => {
+        try {
+          await this.app.vault.createFolder(vaultPath);
+        } catch (error) {
+          if (this.app.vault.getAbstractFileByPath(vaultPath) === null) {
+            throw error;
+          }
+        }
+      },
+      writeFile: async (vaultPath: string, content: string) => {
+        await this.app.vault.create(vaultPath, content);
+      },
+    };
+    return writeDistilledCards(adapter, this.lectioSettings.cardsFolder, cards);
+  }
+
+  private async openVaultFile(vaultPath: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(vaultPath);
+    if (file instanceof TFile) {
+      await this.app.workspace.getLeaf(false).openFile(file);
+    }
+  }
+
   private async updateSettings(
     mutator: (draft: LectioSettings) => void,
     options?: UpdateSettingsOptions,
@@ -238,17 +330,9 @@ export default class LectioPlugin extends Plugin {
     const draft = serializeSettings(this.lectioSettings);
     mutator(draft);
     this.lectioSettings = mergeSettings(draft);
-    const snapshotToPersist = serializeSettings(this.lectioSettings);
     this.syncBackends();
 
-    // Serialize `saveData` writes so concurrent callers cannot overwrite newer settings.
-    const saveTask = this.settingsSaveChain
-      .catch(() => {
-        // Keep queue alive after a transient write error.
-      })
-      .then(() => this.saveData(snapshotToPersist));
-    this.settingsSaveChain = saveTask;
-    await saveTask;
+    await this.persistPluginData();
 
     for (const view of this.getOpenLectioViews()) {
       await view.onSettingsUpdated({ refreshModels: options?.refreshModels === true });
